@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: 原始 Clash YAML 和节点凭据
+ * [OUTPUT]: 派生配置、生成候选池并支持回滚
+ * [POS]: 维护主配置与候选池的结构约束
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
 import (
@@ -7,7 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 // LoadYAML 读取 YAML 顶层必须是 map。
@@ -27,7 +33,7 @@ func LoadYAML(path string) (map[string]any, error) {
 	return m, nil
 }
 
-// YDump 序列化 YAML，保留字段顺序，UTF-8 原样输出。
+// YDump 以两个空格缩进序列化 YAML。
 func YDump(v any) (string, error) {
 	var buf strings.Builder
 	enc := yaml.NewEncoder(&buf)
@@ -132,7 +138,10 @@ func GetNode(config map[string]any, nodeName string) (map[string]any, string, st
 	if !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "\r\n") {
 		return nil, "", "", fmt.Errorf("节点缺少有效 WebSocket 路径")
 	}
-	uuid := fmt.Sprint(node["uuid"])
+	if skip, ok := node["skip-cert-verify"]; ok && !strings.EqualFold(fmt.Sprint(skip), "false") {
+		return nil, "", "", fmt.Errorf("原节点未启用证书校验，请先关闭 skip-cert-verify")
+	}
+	uuid, _ := node["uuid"].(string)
 	if uuid == "" || strings.EqualFold(uuid, "xxx") || strings.EqualFold(uuid, "replace_with_your_uuid") {
 		return nil, "", "", fmt.Errorf("请导入带真实 UUID 的原始 YAML（不会在界面显示或上传 UUID）")
 	}
@@ -141,7 +150,7 @@ func GetNode(config map[string]any, nodeName string) (map[string]any, string, st
 
 // DeriveNode 由原始节点派生 IP 替换后的副本。
 func DeriveNode(original map[string]any, ip, name, domain string) map[string]any {
-	// 深拷贝（YAML 反序列化后再编码走一次保证结构独立）
+	// 深拷贝嵌套字段，避免候选共享原节点请求头。
 	copied, ok := deepCopy(original).(map[string]any)
 	if !ok {
 		copied = map[string]any{}
@@ -222,6 +231,7 @@ func GenerateProvider(state *State, ips []string) (map[string]any, error) {
 
 // GenerateMain 生成主配置（含 Provider + 策略组）。
 func GenerateMain(config map[string]any, state *State) (map[string]any, error) {
+	const healthURL = "https://www.gstatic.com/generate_204"
 	out := deepCopy(config).(map[string]any)
 
 	providers, _ := out["proxy-providers"].(map[string]any)
@@ -240,11 +250,11 @@ func GenerateMain(config map[string]any, state *State) (map[string]any, error) {
 		"proxy":    "DIRECT",
 		"health-check": map[string]any{
 			"enable":          true,
-			"url":             "https://www.gstatic.com/generate_204",
+			"url":             healthURL,
 			"interval":        300,
 			"timeout":         6000,
 			"lazy":            false,
-			"expected-status": 204,
+			"expected-status": "204",
 		},
 	}
 
@@ -292,21 +302,17 @@ func GenerateMain(config map[string]any, state *State) (map[string]any, error) {
 		}
 	}
 
-	// 追加动态策略组
-	// Fallback 组：候选池优先，原始节点作最终兜底（候选全挂时不断网）。
-	// Mihomo 的 fallback 顺序：use 拉的代理在前，proxies 列的在后。
+	// Mihomo 会把 proxies 放在 use 前。显式嵌套测速组来确定顺序。
+	// 空池交给原节点，避免测速组隐式回退到 DIRECT。
 	groupsRaw = append(groupsRaw,
 		map[string]any{
 			"name": Auto, "type": "url-test", "use": []any{Provider},
-			"url": "https://www.gstatic.com/generate_204", "interval": 300,
-			"tolerance": 100, "timeout": 6000, "lazy": false,
+			"empty-fallback": state.NodeName, "tolerance": 50,
+			"url": healthURL, "interval": 300, "timeout": 6000, "lazy": false, "expected-status": "204",
 		},
 		map[string]any{
-			"name": Fallback, "type": "fallback",
-			"use":     []any{Provider},
-			"proxies": []any{state.NodeName}, // ← 兜底：原始 VLESS 节点
-			"url":     "https://www.gstatic.com/generate_204", "interval": 300,
-			"timeout": 6000, "lazy": false,
+			"name": Fallback, "type": "fallback", "proxies": []any{Auto, state.NodeName},
+			"url": healthURL, "interval": 300, "timeout": 6000, "lazy": false, "expected-status": "204",
 		},
 	)
 	out["proxy-groups"] = groupsRaw
@@ -327,6 +333,8 @@ func GenerateMain(config map[string]any, state *State) (map[string]any, error) {
 // Setup 生成 clash-auto.yaml（对应 Python setup）。
 // 稳定 token：重复生成时复用旧 token（YAML 重导入不换 URL）。
 func Setup(workdir, configFile, nodeName string) (string, error) {
+	poolMu.Lock()
+	defer poolMu.Unlock()
 	raw, err := LoadYAML(configFile)
 	if err != nil {
 		return "", err
@@ -443,6 +451,8 @@ func Setup(workdir, configFile, nodeName string) (string, error) {
 
 // Rollback 恢复上一次候选池；返回是否成功。
 func Rollback(workdir string) (bool, error) {
+	poolMu.Lock()
+	defer poolMu.Unlock()
 	last := filepath.Join(workdir, "cf-proxies.previous.yaml")
 	now := filepath.Join(workdir, "cf-proxies.yaml")
 	if _, err := os.Stat(last); err != nil {

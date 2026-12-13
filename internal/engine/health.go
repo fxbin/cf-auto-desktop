@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: 定时器、候选池与 ProbeWS
+ * [OUTPUT]: 摘除连续失败的候选，保留至少一个
+ * [POS]: 在两次扫描之间维护候选池
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
 import (
@@ -18,21 +24,18 @@ import (
 //   - 只做协议检查（1 次 ProbeWS），不做延迟采样（成本低）
 //   - 失败阈值 2 次：避免瞬时抖动误摘
 //   - 最终兜底：摘到只剩 1 个就停手（fallback 组还有原节点）
-//   - 与 do_scan 并发安全：写 cf-proxies.yaml 走 AtomicWrite
+//   - 仅在本轮读取的候选池仍有效时提交。
 type HealthProbe struct {
-	workdir    string
-	domain     string
-	wspath     string
-	interval   time.Duration
-	failLimit  int
-	stop       *StopEvent
-	mu         sync.Mutex
-	failCount  map[string]int
-	lastResult map[string]time.Time
+	workdir   string
+	interval  time.Duration
+	failLimit int
+	stop      *StopEvent
+	mu        sync.Mutex
+	failCount map[string]int
 }
 
 // NewHealthProbe 构造。interval ≤ 0 时用 60s；failLimit ≤ 0 时用 2。
-func NewHealthProbe(workdir, domain, wsPath string, interval time.Duration, failLimit int) *HealthProbe {
+func NewHealthProbe(workdir string, interval time.Duration, failLimit int) *HealthProbe {
 	if interval <= 0 {
 		interval = 60 * time.Second
 	}
@@ -40,14 +43,11 @@ func NewHealthProbe(workdir, domain, wsPath string, interval time.Duration, fail
 		failLimit = 2
 	}
 	return &HealthProbe{
-		workdir:    workdir,
-		domain:     domain,
-		wspath:     wsPath,
-		interval:   interval,
-		failLimit:  failLimit,
-		stop:       NewStopEvent(),
-		failCount:  map[string]int{},
-		lastResult: map[string]time.Time{},
+		workdir:   workdir,
+		interval:  interval,
+		failLimit: failLimit,
+		stop:      NewStopEvent(),
+		failCount: map[string]int{},
 	}
 }
 
@@ -79,26 +79,29 @@ func (h *HealthProbe) Stop() {
 
 // tick 单轮健康检查。
 func (h *HealthProbe) tick(log func(string)) {
+	prevPath := filepath.Join(h.workdir, "cf-proxies.yaml")
+	snapshot, err := os.Stat(prevPath)
+	if err != nil {
+		return
+	}
 	state, err := LoadState(h.workdir, false)
 	if err != nil || state == nil {
 		return
 	}
-	prevPath := filepath.Join(h.workdir, "cf-proxies.yaml")
 	data, err := LoadYAML(prevPath)
 	if err != nil {
 		return
 	}
 	proxies, _ := data["proxies"].([]any)
-	if len(proxies) <= 1 {
+	if len(proxies) <= 1 || len(proxies) > 5 {
 		return // 已到底线，不再摘
 	}
 
 	// 并发快速探测
 	var wg sync.WaitGroup
 	type res struct {
-		ip  string
-		ok  bool
-		pop string
+		ip string
+		ok bool
 	}
 	results := make([]res, len(proxies))
 	for i, it := range proxies {
@@ -107,8 +110,8 @@ func (h *HealthProbe) tick(log func(string)) {
 		wg.Add(1)
 		go func(i int, ip string) {
 			defer wg.Done()
-			_, pop, ok := ProbeWS(ip, state.Domain, state.Path, 3*time.Second)
-			results[i] = res{ip: ip, ok: ok, pop: pop}
+			_, _, ok := probeWS(h.stop.ctx, ip, state.Domain, state.Path, 3*time.Second)
+			results[i] = res{ip: ip, ok: ok}
 		}(i, ip)
 	}
 	wg.Wait()
@@ -116,12 +119,13 @@ func (h *HealthProbe) tick(log func(string)) {
 	// 更新失败计数
 	h.mu.Lock()
 	bad := map[string]bool{}
+	previous := h.failCount
+	h.failCount = make(map[string]int, len(results))
 	for _, r := range results {
 		if r.ok {
 			h.failCount[r.ip] = 0
-			h.lastResult[r.ip] = time.Now()
 		} else {
-			h.failCount[r.ip]++
+			h.failCount[r.ip] = previous[r.ip] + 1
 			if h.failCount[r.ip] >= h.failLimit {
 				bad[r.ip] = true
 			}
@@ -166,13 +170,19 @@ func (h *HealthProbe) tick(log func(string)) {
 	if err != nil {
 		return
 	}
+	poolMu.Lock()
+	defer poolMu.Unlock()
+	current, err := os.Stat(prevPath)
+	if err != nil || !os.SameFile(snapshot, current) || h.stop.IsSet() {
+		return
+	}
 	if err := AtomicWrite(prevPath, text); err != nil {
 		log("健康探针写入失败：" + err.Error())
 		return
 	}
-	log(fmt.Sprintf("健康探针摘除 %d 个坏 IP，剩余 %d 个", len(bad), len(keep)))
+	log(fmt.Sprintf("健康探针摘除 %d 个坏 IP，剩余 %d 个", len(results)-len(keep), len(keep)))
 	_ = UpdatePrefs(h.workdir, func(p *Prefs) {
-		p.LastStatus = fmt.Sprintf("健康探针摘除 %d 个坏 IP", len(bad))
+		p.LastStatus = fmt.Sprintf("健康探针摘除 %d 个坏 IP", len(results)-len(keep))
 	})
 }
 
@@ -186,6 +196,3 @@ func (h *HealthProbe) Status() map[string]int {
 	}
 	return out
 }
-
-// os is used above; silence unused if any
-var _ = os.Getenv

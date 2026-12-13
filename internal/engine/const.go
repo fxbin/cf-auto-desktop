@@ -1,17 +1,11 @@
-// Package engine is the Go port of src/engine.py.
-//
-// 与 Python 版保持行为对齐：
-//   - YAML 处理（VLESS+WS+TLS 识别、配置生成）
-//   - TLS + RFC6455 WebSocket 101 探活
-//   - CloudflareSpeedTest 官方下载（HTTPS 白名单 + SHA256 校验 + 白名单解压）
-//   - 127.0.0.1 HTTP Provider（候选池 + 外壳 URL 订阅）
-//   - prefs / state 原子写、0600 权限
-//
-// 硬边界（与 Python 版一致）：
-//   - 只允许 https + CFST_ALLOWED_HOSTS 拉取 cfst
-//   - 无 sha256 digest → fail closed
-//   - 只解压 cfst / ip.txt，拒绝 zip-slip
-//   - 从不执行 cfst，只落盘 + 更新 prefs
+/**
+ * [INPUT]: 用户主目录与运行平台
+ * [OUTPUT]: 定义存储位置、扫描预设和下载白名单
+ * [POS]: 统一桌面端和引擎的配置约定
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
+// Package engine 负责订阅配置、候选探测与本地持久化。
+// 下载流程只安装 cfst。扫描流程负责启动和取消 cfst。
 package engine
 
 import (
@@ -55,17 +49,18 @@ var ScanPresets = map[string]ScanPreset{
 
 // CloudflareSpeedTest 官方下载硬约束。
 const (
-	CfstRepoOwner   = "XIU2"
-	CfstRepoName    = "CloudflareSpeedTest"
-	CfstReleaseAPI  = "https://api.github.com/repos/" + CfstRepoOwner + "/" + CfstRepoName + "/releases/latest"
-	CfstExpectedUA  = "CF-Auto-Desktop/1 (+local; personal use)"
+	CfstRepoOwner  = "XIU2"
+	CfstRepoName   = "CloudflareSpeedTest"
+	CfstReleaseAPI = "https://api.github.com/repos/" + CfstRepoOwner + "/" + CfstRepoName + "/releases/latest"
+	CfstExpectedUA = "CF-Auto-Desktop/1 (+local; personal use)"
 )
 
 // CfstAllowedHosts 域名白名单：严格 https + 精确匹配（拒绝 github.com.evil.com 等）。
 var CfstAllowedHosts = map[string]bool{
-	"github.com":                   true,
-	"api.github.com":               true,
-	"objects.githubusercontent.com": true,
+	"github.com":                           true,
+	"api.github.com":                       true,
+	"objects.githubusercontent.com":        true,
+	"release-assets.githubusercontent.com": true,
 }
 
 // AppHome 返回 `~/Library/Application Support/CF Auto Desktop`。

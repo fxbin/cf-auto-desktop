@@ -13,10 +13,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: "1.23"
-  WAILS_VERSION: "v2.11.0"
-  GOPROXY: https://goproxy.cn,direct
-  GOSUMDB: "off"
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
 
 jobs:
   # ─────────────────────────────────────────────────────────────────────────
@@ -28,19 +25,19 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: go.mod
           cache: true
 
       - name: Go vet
-        run: CGO_ENABLED=0 go vet ./...
+        run: go vet ./...
 
       - name: Go test
-        run: CGO_ENABLED=0 go test -count=1 ./...
+        run: go test -race -count=1 ./...
 
       - name: Test summary
         if: always()
@@ -48,45 +45,28 @@ jobs:
           echo "## Go 测试结果" >> "$GITHUB_STEP_SUMMARY"
           echo "- 触发：\`${{ github.event_name }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "- Commit：\`${{ github.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Go：\`${{ env.GO_VERSION }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Go：\`$(go version)\`" >> "$GITHUB_STEP_SUMMARY"
 
   # ─────────────────────────────────────────────────────────────────────────
   # Job 2 · 构建（macOS .app）
   # ─────────────────────────────────────────────────────────────────────────
   build:
-    name: Wails 构建
+    name: AppKit 构建
     runs-on: macos-latest
     needs: test
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: go.mod
           cache: true
 
-      - name: Cache Wails CLI
-        id: cache-wails
-        uses: actions/cache@v4
-        with:
-          path: ~/go/bin/wails
-          key: wails-cli-${{ env.WAILS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Install Wails CLI
-        if: steps.cache-wails.outputs.cache-hit != 'true'
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
-
-      - name: Add Wails to PATH
-        run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
-      - name: Verify Wails
-        run: wails version
-
       - name: Build .app (darwin/arm64)
-        run: wails build -platform darwin/arm64 -clean
+        run: ./build.sh arm64
 
       - name: Check bundle size
         id: bundle
@@ -101,12 +81,12 @@ jobs:
           echo "## 构建产物" >> "$GITHUB_STEP_SUMMARY"
           echo "- \`.app\` 体积：**${SIZE} MB**" >> "$GITHUB_STEP_SUMMARY"
           echo "- 路径：\`build/bin/CF Auto Desktop.app\`" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$SIZE" -gt 30 ]; then
-            echo "::warning::体积超过 30 MB 阈值，请检查是否误入 Qt/无用 framework"
+          if [ "$SIZE" -gt 9 ]; then
+            echo "::warning::体积超过 9 MiB，请检查新增依赖"
           fi
 
       - name: Upload .app artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: CF-Auto-Desktop-macos-arm64
           path: build/bin/CF Auto Desktop.app
@@ -124,40 +104,26 @@ jobs:
   # Job 3 · 全架构构建（仅 main push，供分发）
   # ─────────────────────────────────────────────────────────────────────────
   build-universal:
-    name: Wails 构建（universal）
+    name: AppKit 构建（universal）
     runs-on: macos-latest
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7.1.0
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: go.mod
           cache: true
 
-      - name: Cache Wails CLI
-        id: cache-wails
-        uses: actions/cache@v4
-        with:
-          path: ~/go/bin/wails
-          key: wails-cli-${{ env.WAILS_VERSION }}-${{ runner.os }}-${{ runner.arch }}
-
-      - name: Install Wails CLI
-        if: steps.cache-wails.outputs.cache-hit != 'true'
-        run: go install github.com/wailsapp/wails/v2/cmd/wails@${{ env.WAILS_VERSION }}
-
-      - name: Add Wails to PATH
-        run: echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
       - name: Build .app (darwin/universal)
-        run: wails build -platform darwin/universal -clean
+        run: ./build.sh universal
 
       - name: Upload universal .app
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: CF-Auto-Desktop-macos-universal
           path: build/bin/CF Auto Desktop.app
@@ -173,7 +139,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0  # 全历史扫描
 

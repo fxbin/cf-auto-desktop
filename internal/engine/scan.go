@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: cfst 输出、主动探测和被动延迟
+ * [OUTPUT]: 排序并按边缘机房分组选取候选
+ * [POS]: 编排扫描、预览和原子发布
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
 import (
@@ -159,17 +165,20 @@ func DoScan(workdir string, stop *StopEvent, log func(string), dryRun bool,
 		// 等待 + 超时/取消
 		done := make(chan error, 1)
 		go func() { done <- cmd.Wait() }()
-		start := time.Now()
 		select {
+		case <-stop.C():
+			_ = cmd.Process.Kill()
+			<-done
+			return nil, fmt.Errorf("已取消扫描，原节点池不变")
 		case err := <-done:
 			if err != nil {
 				return nil, fmt.Errorf("CFST 退出代码 %v，请查看本地 cfst-run.log", err)
 			}
 		case <-time.After(20 * time.Minute):
 			_ = cmd.Process.Kill()
+			<-done
 			return nil, fmt.Errorf("CFST 扫描超时，原节点池不变")
 		}
-		_ = start
 		if stop.IsSet() {
 			return nil, fmt.Errorf("已取消扫描，原节点池不变")
 		}
@@ -259,19 +268,13 @@ func DoScan(workdir string, stop *StopEvent, log func(string), dryRun bool,
 		}
 	}
 
-	// 先把主动探测结果写入元数据（时间衰减的基础）
-	for _, r := range results {
-		mihomoMs := 0
-		if name, ok := ipToName[r.IP]; ok {
-			if d, ok := mihomoDelays[name]; ok {
-				mihomoMs = d.DelayMs
-			}
-		}
-		UpdateMetaFromProbe(workdir, r.IP, r.ProtoOK, mihomoMs)
+	if stop.IsSet() {
+		return nil, fmt.Errorf("已取消扫描，原节点池不变")
 	}
-
-	// 加载候选元数据（TTL / 时间衰减）
-	metaMap := LoadCandidateMeta(workdir)
+	metaMap, err := mergeProbes(workdir, results, ipToName, mihomoDelays, dryRun)
+	if err != nil {
+		log("候选历史保存失败：" + err.Error())
+	}
 
 	// 合格筛选 + Mihomo 被动加权 + 时间衰减
 	var passing []scored
@@ -339,6 +342,11 @@ func DoScan(workdir string, stop *StopEvent, log func(string), dryRun bool,
 	}
 
 	// 原子发布
+	poolMu.Lock()
+	defer poolMu.Unlock()
+	if stop.IsSet() {
+		return nil, fmt.Errorf("已取消扫描，原节点池不变")
+	}
 	if current, err := os.ReadFile(prevPath); err == nil {
 		_ = AtomicWrite(filepath.Join(workdir, "cf-proxies.previous.yaml"), string(current))
 	}

@@ -1,7 +1,14 @@
+/**
+ * [INPUT]: GitHub Release 与本地 cfst 文件
+ * [OUTPUT]: 校验下载包，安装 cfst 和 ip.txt
+ * [POS]: 为桌面端准备测速工具，不启动扫描
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -34,7 +41,7 @@ func AssertOfficialURL(raw string) error {
 	if err != nil {
 		return fmt.Errorf("URL 解析失败")
 	}
-	if u.Scheme != "https" {
+	if u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
 		return fmt.Errorf("只允许 https 下载")
 	}
 	host := strings.ToLower(u.Hostname())
@@ -58,13 +65,23 @@ func SHA256File(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// 下载跳转也必须指向官方 HTTPS 地址。
+func officialClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("下载重定向过多")
+		}
+		return AssertOfficialURL(req.URL.String())
+	}}
+}
+
 // fetchJSON 拉取 GitHub API 元数据。
-func fetchJSON(raw string, out any) error {
+func fetchJSON(ctx context.Context, raw string, out any) error {
 	if err := AssertOfficialURL(raw); err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
-	req, err := http.NewRequest("GET", raw, nil)
+	client := officialClient(20 * time.Second)
+	req, err := http.NewRequestWithContext(ctx, "GET", raw, nil)
 	if err != nil {
 		return err
 	}
@@ -82,12 +99,12 @@ func fetchJSON(raw string, out any) error {
 }
 
 // downloadTo 流式下载到 dest。
-func downloadTo(raw, dest string, progress func(done, total int64)) error {
+func downloadTo(ctx context.Context, raw, dest string, progress func(done, total int64)) error {
 	if err := AssertOfficialURL(raw); err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: 180 * time.Second}
-	req, err := http.NewRequest("GET", raw, nil)
+	client := officialClient(180 * time.Second)
+	req, err := http.NewRequestWithContext(ctx, "GET", raw, nil)
 	if err != nil {
 		return err
 	}
@@ -141,8 +158,8 @@ type ghAsset struct {
 }
 
 type ghRelease struct {
-	TagName string     `json:"tag_name"`
-	Assets  []ghAsset  `json:"assets"`
+	TagName string    `json:"tag_name"`
+	Assets  []ghAsset `json:"assets"`
 }
 
 // DownloadCfst 从 GitHub 官方 Releases 下载 cfst + ip.txt 并安装。
@@ -167,7 +184,7 @@ func DownloadCfst(workdir string, log func(string), progress func(done, total in
 	}
 	log("查询官方 Releases：" + CfstRepoOwner + "/" + CfstRepoName + " …")
 	var meta ghRelease
-	if err := fetchJSON(CfstReleaseAPI, &meta); err != nil {
+	if err := fetchJSON(stop.ctx, CfstReleaseAPI, &meta); err != nil {
 		return "", err
 	}
 	var asset *ghAsset
@@ -203,8 +220,8 @@ func DownloadCfst(workdir string, log func(string), progress func(done, total in
 	defer os.RemoveAll(tmpDir)
 
 	zipPath := filepath.Join(tmpDir, want)
-	log("开始下载（未使用代理环境变量；走 HTTPS + SHA256 校验）…")
-	if err := downloadTo(asset.BrowserDownloadURL, zipPath, progress); err != nil {
+	log("开始下载（HTTPS + SHA256 校验）…")
+	if err := downloadTo(stop.ctx, asset.BrowserDownloadURL, zipPath, progress); err != nil {
 		return "", err
 	}
 	if stop.IsSet() {
@@ -371,6 +388,11 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	defer in.Close()
+	if src, err := in.Stat(); err == nil {
+		if dest, err := os.Stat(dst); err == nil && os.SameFile(src, dest) {
+			return nil
+		}
+	}
 	out, err := os.Create(dst)
 	if err != nil {
 		return err

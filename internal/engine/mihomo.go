@@ -1,9 +1,18 @@
+/**
+ * [INPUT]: 本机 Mihomo 控制接口
+ * [OUTPUT]: 只读提取延迟并计算权重
+ * [POS]: 为扫描排序补充被动延迟
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
 import (
 	"encoding/json"
 	"fmt"
+	"go.yaml.in/yaml/v4"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -47,19 +56,17 @@ func (c *MihomoClient) FetchDelays() map[string]MihomoDelay {
 	if c == nil || c.BaseURL == "" {
 		return out
 	}
-	// 只信任回环
-	if !strings.Contains(c.BaseURL, "127.0.0.1") && !strings.Contains(c.BaseURL, "::1") {
+	if !localController(c.BaseURL) {
 		return out
 	}
-	url := strings.TrimRight(c.BaseURL, "/") + "/proxies"
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequest(http.MethodGet, strings.TrimSuffix(c.BaseURL, "/")+"/proxies", nil)
 	if err != nil {
 		return out
 	}
 	if c.Secret != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Secret)
 	}
-	client := &http.Client{Timeout: c.Timeout}
+	client := &http.Client{Timeout: c.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
 		return out // Mihomo 未运行
@@ -126,26 +133,33 @@ func BoostScore(delayMs int, sampleN int) float64 {
 	}
 }
 
-// FetchControllerConfig 从 clash-auto.yaml 提取 external-controller 与 secret。
-// 只做纯文本行扫描（避免引 YAML 依赖）。
-func FetchControllerConfig(clashYAML []byte) (baseURL, secret string) {
-	lines := strings.Split(string(clashYAML), "\n")
-	for _, ln := range lines {
-		t := strings.TrimSpace(ln)
-		if strings.HasPrefix(t, "external-controller:") {
-			v := strings.TrimSpace(strings.TrimPrefix(t, "external-controller:"))
-			v = strings.Trim(v, `"'`)
-			if v != "" && !strings.HasPrefix(v, "http") {
-				v = "http://" + v
-			}
-			baseURL = v
-		} else if strings.HasPrefix(t, "secret:") {
-			v := strings.TrimSpace(strings.TrimPrefix(t, "secret:"))
-			v = strings.Trim(v, `"'`)
-			secret = v
-		}
+// 仅接受本机字面地址，禁止用户信息、路径和重定向。
+func localController(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return false
 	}
-	return baseURL, secret
+	addr, err := netip.ParseAddrPort(u.Host)
+	return err == nil && addr.Port() > 0 && addr.Addr().IsLoopback() && addr.Addr().Zone() == ""
+}
+
+// FetchControllerConfig 只读取顶层字段，忽略节点内部的同名字段。
+func FetchControllerConfig(clashYAML []byte) (baseURL, secret string) {
+	var cfg struct {
+		Controller string `yaml:"external-controller"`
+		Secret     string `yaml:"secret"`
+	}
+	if yaml.Unmarshal(clashYAML, &cfg) != nil || cfg.Controller == "" {
+		return "", ""
+	}
+	baseURL = cfg.Controller
+	if !strings.Contains(baseURL, "://") {
+		baseURL = "http://" + baseURL
+	}
+	if !localController(baseURL) {
+		return "", ""
+	}
+	return baseURL, cfg.Secret
 }
 
 // FormatDelayMs 人类可读延迟。

@@ -4,9 +4,6 @@
 *.out
 coverage.html
 
-# Wails 生成的前端 bindings（构建时由 wails 重新生成）
-/frontend/wailsjs/
-
 # IDE / OS
 .DS_Store
 .idea/

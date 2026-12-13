@@ -1,32 +1,23 @@
+/**
+ * [INPUT]: 并发取消信号
+ * [OUTPUT]: 通知全部等待者停止工作
+ * [POS]: 为扫描和健康检查提供取消机制
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
-import (
-	"sync/atomic"
-	"time"
-)
+import "context"
 
-// StopEvent 是跨协程的取消信号（对应 Python threading.Event）。
+// 每个任务共用一个取消上下文。取消会同时中断网络请求与通道等待。
 type StopEvent struct {
-	v atomic.Bool
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
-// NewStopEvent 创建未触发的 StopEvent。
-func NewStopEvent() *StopEvent { return &StopEvent{} }
-
-// Set 置位。
-func (s *StopEvent) Set() { s.v.Store(true) }
-
-// IsSet 是否已置位。
-func (s *StopEvent) IsSet() bool { return s.v.Load() }
-
-// C 返回一个在 Set() 时关闭的 channel，用于 select。
-func (s *StopEvent) C() <-chan struct{} {
-	ch := make(chan struct{})
-	go func() {
-		for !s.IsSet() {
-			time.Sleep(50 * time.Millisecond)
-		}
-		close(ch)
-	}()
-	return ch
+func NewStopEvent() *StopEvent {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &StopEvent{ctx: ctx, cancel: cancel}
 }
+func (s *StopEvent) Set()               { s.cancel() }
+func (s *StopEvent) C() <-chan struct{} { return s.ctx.Done() }
+func (s *StopEvent) IsSet() bool        { return s.ctx.Err() != nil }

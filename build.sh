@@ -1,62 +1,50 @@
 #!/usr/bin/env bash
-# CF Auto Desktop — macOS 构建脚本
-#
-# 用法：
-#   ./build.sh                # arm64（Apple Silicon 默认）
-#   ./build.sh universal      # 通用二进制（Intel + Apple Silicon）
-#   ./build.sh dev            # 开发模式（热重载）
+# [INPUT]: Go、Command Line Tools、图标与应用清单
+# [OUTPUT]: build/bin 下的独立 macOS 应用
+# [POS]: 本地与 CI 共用的构建入口
+# [PROTOCOL]: Update this header on change, then check AGENTS.md
 set -euo pipefail
 cd "$(dirname "$0")"
-
-if [[ "$(uname -s)" != 'Darwin' ]]; then
-  echo '必须在 macOS 上构建。' >&2
-  exit 1
-fi
-
-# 检查 Go
-if ! command -v go >/dev/null; then
-  echo '找不到 go。请安装 Go 1.22+：https://go.dev/dl/' >&2
-  exit 1
-fi
-
-# 检查 / 自动装 Wails CLI
-if ! command -v wails >/dev/null; then
-  echo '找不到 wails CLI，尝试安装…'
-  export PATH="$PATH:$(go env GOPATH)/bin"
-  if ! command -v wails >/dev/null; then
-    go install github.com/wailsapp/wails/v2/cmd/wails@latest
-    export PATH="$PATH:$(go env GOPATH)/bin"
-  fi
-fi
-
-# 国内加速（可选）
-export GOPROXY="${GOPROXY:-https://goproxy.cn,direct}"
-export GOSUMDB="${GOSUMDB:-off}"
-
-mode="${1:-arm64}"
+[[ "$(uname -s)" == Darwin ]] || { echo "请在 macOS 构建" >&2; exit 1; }
+export CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=13.0
+mode=${1:-$(go env GOARCH)}
 case "$mode" in
-  dev)
-    echo '→ 开发模式（wails dev，热重载）'
-    exec wails dev
-    ;;
-  universal)
-    echo '→ 构建通用二进制（darwin/universal）'
-    wails build -platform darwin/universal -clean
-    ;;
-  arm64|*)
-    echo '→ 构建 Apple Silicon 二进制（darwin/arm64）'
-    wails build -platform darwin/arm64 -clean
-    ;;
+  dev) exec go run . ;;
+  arm64|amd64|universal) ;;
+  *) echo "用法 ./build.sh [arm64|amd64|universal|dev]" >&2; exit 1 ;;
 esac
 
-APP='build/bin/CF Auto Desktop.app'
-if [[ -d "$APP" ]]; then
-  SIZE=$(du -sh "$APP" | awk '{print $1}')
-  printf '\n✅ 打包完成：%s\n   实际体积：%s\n' "$PWD/$APP" "$SIZE"
-  echo '   未做 Apple 签名 / 公证，仅自己使用。'
-  echo
-  echo '   启动：open "build/bin/CF Auto Desktop.app"'
+name='CF Auto Desktop'
+mkdir -p build/bin
+stage=$(mktemp -d build/bin/.stage.XXXXXX)
+trap 'rm -rf "$stage"' EXIT
+bundle="$stage/$name.app"
+contents="$bundle/Contents"
+mkdir -p "$contents/MacOS" "$contents/Resources"
+cp build/darwin/Info.plist "$contents/"
+plutil -lint "$contents/Info.plist"
+bin="$contents/MacOS/$name"
+
+compile() {
+  GOARCH="$1" go build -trimpath -tags nethttpomithttp2 -ldflags="-s -w" -o "$2" .
+}
+if [[ "$mode" == universal ]]; then
+  compile arm64 "$stage/arm64"
+  compile amd64 "$stage/amd64"
+  lipo -create "$stage/arm64" "$stage/amd64" -output "$bin"
 else
-  echo '❌ 未找到 .app 输出' >&2
-  exit 1
+  compile "$mode" "$bin"
 fi
+
+icons="$stage/icon.iconset"
+mkdir "$icons"
+for n in 16 32 128 256 512; do
+  sips -z "$n" "$n" build/appicon.png --out "$icons/icon_${n}x${n}.png" >/dev/null
+  sips -z "$((2*n))" "$((2*n))" build/appicon.png --out "$icons/icon_${n}x${n}@2x.png" >/dev/null
+done
+iconutil -c icns "$icons" -o "$contents/Resources/iconfile.icns"
+codesign --force --sign - "$bundle"
+codesign --verify --strict "$bundle"
+rm -rf "build/bin/$name.app"
+mv "$bundle" build/bin/
+du -sh "build/bin/$name.app"

@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: launchctl、应用路径与文件锁
+ * [OUTPUT]: 设置登录启动并限制单实例
+ * [POS]: 隔离 macOS 进程和登录环境
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
 import (
@@ -41,7 +47,7 @@ func StartupCommand() []string {
 	dir := filepath.Dir(exe)
 	if strings.HasSuffix(filepath.Dir(dir), "Contents") {
 		bundle := filepath.Dir(filepath.Dir(dir))
-		return []string{"/usr/bin/open", "-a", bundle, "--args", "--background"}
+		return []string{"/usr/bin/open", "-g", bundle, "--args", "--background"}
 	}
 	return []string{exe, "--background"}
 }
@@ -80,20 +86,13 @@ func SetLogin(enabled bool) error {
 		if err := AtomicWrite(path, sb.String()); err != nil {
 			return err
 		}
-		// 尝试立即 bootstrap（失败不致命，登录时生效）
-		cmd := exec.Command("launchctl", "bootstrap", fmt.Sprintf("gui/%d", os.Getuid()), path)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			s := strings.ToLower(string(out))
-			if !strings.Contains(s, "already") {
-				return fmt.Errorf("已创建登录任务，但立即启用失败；重新登录后生效：%s", strings.TrimSpace(string(out)))
-			}
-		}
+		// 登录时由 launchd 加载，避免现在再次打开应用。
 		return nil
 	}
-	// disable
-	_ = exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%d", os.Getuid()), LaunchAgentLabel).Run()
-	_ = os.Remove(path)
+	_ = exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%d/%s", os.Getuid(), LaunchAgentLabel)).Run()
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	return nil
 }
 

@@ -1,12 +1,21 @@
+/**
+ * [INPUT]: 本地配置文件与随机令牌
+ * [OUTPUT]: 在回环地址提供订阅和候选池
+ * [POS]: 向本机客户端发布已生成的配置
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"time"
 )
 
 // ProviderServer 只绑 127.0.0.1，随机 token URL；对应 Python ProviderServer。
@@ -27,8 +36,12 @@ func NewProviderServer(workdir string) *ProviderServer {
 	return &ProviderServer{workdir: workdir}
 }
 
-// Start 启动 HTTP 服务（阻塞式 ListenAndServe 在 goroutine）。
+// Start 同步绑定本机端口，监听成功后再后台服务。
 func (p *ProviderServer) Start() error {
+	return p.listen(Port)
+}
+
+func (p *ProviderServer) listen(port int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.srv != nil {
@@ -39,6 +52,9 @@ func (p *ProviderServer) Start() error {
 		return err
 	}
 	token := state.Token
+	if token == "" {
+		return fmt.Errorf("订阅令牌为空，请重新生成配置")
+	}
 
 	routes := map[string]string{
 		"/" + token + "/cf-proxies.yaml": filepath.Join(p.workdir, "cf-proxies.yaml"),
@@ -47,36 +63,42 @@ func (p *ProviderServer) Start() error {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		u, err := url.Parse(r.URL.String())
-		if err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
-		}
-		target, ok := routes[u.Path]
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		target, ok := routes[r.URL.Path]
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		data, err := os.ReadFile(target)
+		f, err := os.Open(target)
+		if err != nil {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		defer f.Close()
+		info, err := f.Stat()
 		if err != nil {
 			http.Error(w, "not ready", http.StatusServiceUnavailable)
 			return
 		}
 		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 		w.Header().Set("Cache-Control", "private, no-store")
-		w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(data)
+		_, _ = io.Copy(w, f)
 	})
 
-	p.srv = &http.Server{
-		Addr:    fmt.Sprintf("127.0.0.1:%d", Port),
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second,
+		Addr:    fmt.Sprintf("127.0.0.1:%d", port),
 		Handler: mux,
 	}
-	go func() {
-		_ = p.srv.ListenAndServe()
-	}()
+	listener, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		return err
+	}
+	srv.Addr = listener.Addr().String()
+	p.srv = srv
+	go srv.Serve(listener)
 	return nil
 }
 

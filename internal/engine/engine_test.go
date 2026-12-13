@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: 临时目录与合成 YAML
+ * [OUTPUT]: 验证配置生成、回滚、评分与下载约束
+ * [POS]: 引擎离线回归测试
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
 import (
@@ -456,28 +462,25 @@ func TestFallbackGroupHasOriginalNodeAsFallback(t *testing.T) {
 	if fmt.Sprint(fallback["type"]) != "fallback" {
 		t.Fatalf("type = %v", fallback["type"])
 	}
-	// use 必须含 Provider
-	use, _ := fallback["use"].([]any)
-	foundProvider := false
-	for _, u := range use {
-		if fmt.Sprint(u) == Provider {
-			foundProvider = true
-		}
+	if _, ok := fallback["use"]; ok {
+		t.Fatal("混合 use 和 proxies 会优先使用固定节点")
 	}
-	if !foundProvider {
-		t.Fatalf("use should contain %s, got %v", Provider, use)
-	}
-	// proxies 必须含原始节点名（兜底）
 	proxies, _ := fallback["proxies"].([]any)
-	foundNode := false
-	for _, p := range proxies {
-		if fmt.Sprint(p) == "VLESS-WS-TLS" {
-			foundNode = true
+	if len(proxies) != 2 || proxies[0] != Auto || proxies[1] != "VLESS-WS-TLS" {
+		t.Fatalf("错误的回退顺序 %v", proxies)
+	}
+	for _, g := range groups {
+		gm := g.(map[string]any)
+		if gm["name"] != Auto {
+			continue
 		}
+		use, _ := gm["use"].([]any)
+		if len(use) != 1 || use[0] != Provider || gm["empty-fallback"] != "VLESS-WS-TLS" || gm["expected-status"] != "204" {
+			t.Fatal("测速组缺少本地候选或安全兜底")
+		}
+		return
 	}
-	if !foundNode {
-		t.Fatalf("proxies should contain VLESS-WS-TLS as fallback, got %v", proxies)
-	}
+	t.Fatal("缺少测速组")
 }
 
 // ── P0-2 · PoP 聚类 ─────────────────────────────────────────────────────
@@ -521,7 +524,7 @@ func TestParseCFRayPoP(t *testing.T) {
 	cases := map[string]string{
 		"7a1b2c3d4e5f6789-HKG": "HKG",
 		"abc-NRT":              "NRT",
-		"abc-sjc":              "SJC", // 小写→大写
+		"abc-sjc":              "SJC",  // 小写→大写
 		"no-dash-here":         "HERE", // 最后一段
 		"":                     "",
 		"nodash":               "",
@@ -572,14 +575,14 @@ func TestBoostScore(t *testing.T) {
 		delayMs, sampleN int
 		want             float64
 	}{
-		{0, 0, 0.5},     // 无数据 → 中性
-		{100, 0, 0.5},   // 无样本 → 中性
-		{30, 5, 1.0},    // 快
+		{0, 0, 0.5},   // 无数据 → 中性
+		{100, 0, 0.5}, // 无样本 → 中性
+		{30, 5, 1.0},  // 快
 		{80, 5, 0.9},
 		{150, 5, 0.7},
 		{250, 5, 0.5},
 		{400, 5, 0.3},
-		{600, 5, 0.1},   // 慢
+		{600, 5, 0.1}, // 慢
 	}
 	for _, c := range cases {
 		got := BoostScore(c.delayMs, c.sampleN)
@@ -639,15 +642,15 @@ func TestFormatDelayMs(t *testing.T) {
 func TestTimeDecayFactor(t *testing.T) {
 	now := time.Now()
 	cases := []struct {
-		age    time.Duration
-		want   float64
+		age  time.Duration
+		want float64
 	}{
-		{0, 1.0},                    // 刚验证
+		{0, 1.0}, // 刚验证
 		{30 * time.Minute, 1.0},
 		{2 * time.Hour, 0.85},
 		{8 * time.Hour, 0.7},
 		{18 * time.Hour, 0.5},
-		{48 * time.Hour, 0.3},       // 过期 → 下限
+		{48 * time.Hour, 0.3}, // 过期 → 下限
 	}
 	for _, c := range cases {
 		ts := now.Add(-c.age).Unix()
@@ -713,5 +716,37 @@ func TestFormatMetaAge(t *testing.T) {
 	}
 	if FormatMetaAge(time.Now().Unix()) != "刚刚" {
 		t.Fatal("now")
+	}
+}
+
+func TestControllerOrigin(t *testing.T) {
+	for _, bad := range []string{"https://127.0.0.1.example.org:9090", "http://127.0.0.1@example.org:9090", "http://example.org:9090/127.0.0.1", "http://[::1]:9090/?x=1", "http://0.0.0.0:9090"} {
+		if localController(bad) {
+			t.Fatalf("不应接受 %s", bad)
+		}
+	}
+	if !localController("http://[::1]:9090") {
+		t.Fatal("应支持 IPv6 回环地址")
+	}
+	base, secret := FetchControllerConfig([]byte("external-controller: 127.0.0.1:9090\nsecret: local\nextra:\n  secret: nested\n"))
+	if base != "http://127.0.0.1:9090" || secret != "local" {
+		t.Fatal("错误读取嵌套字段")
+	}
+}
+
+func TestRejectInsecureOrigin(t *testing.T) {
+	for _, change := range []string{"skip-cert-verify: true", ""} {
+		wd := t.TempDir()
+		yaml := strings.Replace(sampleNodeYAML, "uuid: 123e4567-e89b-42d3-a456-426614174000", change, 1)
+		if change != "" {
+			yaml = strings.Replace(yaml, change, change+"\n    uuid: 123e4567-e89b-42d3-a456-426614174000", 1)
+		}
+		path := filepath.Join(wd, "source.yaml")
+		if err := os.WriteFile(path, []byte(yaml), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Setup(wd, path, "VLESS-WS-TLS"); err == nil {
+			t.Fatal("不应允许缺失凭据或跳过证书校验")
+		}
 	}
 }

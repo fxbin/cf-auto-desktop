@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: 用户私有目录与 JSON 编码
+ * [OUTPUT]: 原子读写偏好和节点凭据
+ * [POS]: 统一引擎与桌面端的持久化接口
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
 import (
@@ -7,19 +13,24 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 )
+
+// 偏好更新串行读改写。候选池的检查和替换共用一把锁。
+var prefsMu, poolMu sync.Mutex
 
 // Prefs 用户偏好 / 状态（对应 Python prefs.json）。
 type Prefs struct {
-	Cfst         string   `json:"cfst"`
-	EveryHours   int      `json:"every_hours"`
-	AutoScan     bool     `json:"auto_scan"`
-	ScanMode     string   `json:"scan_mode"`
-	LastAttempt  float64  `json:"last_attempt"`
-	LastSuccess  float64  `json:"last_success"`
-	LastStatus   string   `json:"last_status"`
-	LastYamlPath string   `json:"last_yaml_path,omitempty"` // 最近导入但未必已生成
-	LastNodes    []string `json:"last_nodes,omitempty"`    // 最近 YAML 的节点名
+	Cfst            string   `json:"cfst"`
+	EveryHours      int      `json:"every_hours"`
+	AutoScan        bool     `json:"auto_scan"`
+	ScheduleEnabled bool     `json:"schedule_enabled,omitempty"` // 旧版默认 auto_scan 为真，但没有运行定时器
+	ScanMode        string   `json:"scan_mode"`
+	LastAttempt     float64  `json:"last_attempt"`
+	LastSuccess     float64  `json:"last_success"`
+	LastStatus      string   `json:"last_status"`
+	LastYamlPath    string   `json:"last_yaml_path,omitempty"` // 最近导入但未必已生成
+	LastNodes       []string `json:"last_nodes,omitempty"`     // 最近 YAML 的节点名
 }
 
 // State 生成配置时保存的凭据（对应 Python state.json）。
@@ -31,8 +42,8 @@ type State struct {
 	Path      string         `json:"path"`
 	Token     string         `json:"token"`
 	NodeName  string         `json:"node_name"`
-	YamlPath  string         `json:"yaml_path,omitempty"`   // 原始 Clash YAML 绝对路径
-	NodeNames []string       `json:"node_names,omitempty"`  // 该 YAML 里的可选节点名
+	YamlPath  string         `json:"yaml_path,omitempty"`  // 原始 Clash YAML 绝对路径
+	NodeNames []string       `json:"node_names,omitempty"` // 该 YAML 里的可选节点名
 }
 
 // AtomicWrite 原子写文本，权限 0600（对应 Python atomic_write）。
@@ -96,6 +107,8 @@ func ReadPrefs(workdir string) (Prefs, error) {
 
 // UpdatePrefs 局部更新偏好（未传字段保留原值）。
 func UpdatePrefs(workdir string, mutate func(*Prefs)) error {
+	prefsMu.Lock()
+	defer prefsMu.Unlock()
 	p, err := ReadPrefs(workdir)
 	if err != nil {
 		return err

@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: 登录项路径和单实例锁
+ * [OUTPUT]: 验证 macOS 集成契约
+ * [POS]: 隔离桌面启动逻辑的回归测试
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
 import (
@@ -33,6 +39,7 @@ func TestStartupCommandHasArgs(t *testing.T) {
 }
 
 func TestSingleInstanceLockRejectsSecond(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	unlock, err := SingleInstanceLock()
 	if err != nil {
 		t.Fatalf("first lock should succeed: %v", err)

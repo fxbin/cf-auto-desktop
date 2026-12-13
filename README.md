@@ -2,86 +2,42 @@
 
 [![CI](https://github.com/fxbin/cf-auto-desktop/actions/workflows/ci.yml/badge.svg)](https://github.com/fxbin/cf-auto-desktop/actions/workflows/ci.yml)
 
-macOS 菜单栏小工具：对你自己的 Clash / Mihomo 本地配置做 Cloudflare 接入 IP 动态优选。只替换候选 IP，不动你的节点本身。
+macOS 菜单栏工具。用自己的 Clash / Mihomo 配置筛选 Cloudflare 接入 IP，保留原节点作为备用线路。应用本身不提供 VPN 出口。
 
-> **技术栈**：Go 1.22+ · Wails v2（WKWebView）· 前端原生 HTML/CSS/JS
+## 开始使用
 
-## 功能
+1. 打开应用，导入原始 YAML。选择直接写在 `proxies` 中的 VLESS + WS + TLS 节点。节点需要有效的 UUID、SNI、WS 路径，并出现在「代理选择」组中。所选节点必须启用证书校验。
+2. 点击「生成 Clash 配置」。应用在用户私有目录生成配置，不改写原始 YAML。
+3. 点击「下载官方 cfst」或导入可信的 cfst 和同目录的 ip.txt。下载功能查询 [XIU2/CloudflareSpeedTest](https://github.com/XIU2/CloudflareSpeedTest/releases/latest) 的最新发行版，校验 SHA256。扫描才会执行该程序。
+4. 先「仅预览」，再「立即扫描并应用」。首次生成时使用历史种子，建议完成扫描后再使用候选池。
+5. 点击「复制订阅 URL」，在 Clash Party 导入，在「代理选择」中选「CF动态容灾」。订阅地址包含访问令牌，勿分享。
+6. 关闭窗口后，点菜单栏的云朵图标可唤回窗口、启动或停止扫描、复制订阅、退出。也可按 ⌘Q 退出。退出将停止本地订阅服务。
 
-- 导入本地 Clash YAML，识别 `VLESS + WS + TLS` 节点
-- **一键下载** 官方 [CloudflareSpeedTest](https://github.com/XIU2/CloudflareSpeedTest)（HTTPS + SHA256 校验，只解压 `cfst` 与 `ip.txt`）
-- 筛完候选后用你的节点域名做 TLS + WebSocket 校验
-- 生成可直接导入 Clash Party 的配置，新增「CF动态容灾 / CF动态测速」策略组
-- **订阅 URL**：外层配置可通过 `http://127.0.0.1:17653/<token>/clash-auto.yaml` 订阅，动态候选池走 HTTP 拉取
-- 菜单栏常驻，可选开机自启、定时扫描（默认 6 小时）
-- 扫描失败或候选不足时**不覆盖**旧节点池，支持一键回滚
-- 本地 Provider 仅监听 `127.0.0.1`，凭据写入用户私有目录（`0600`）
+**从旧版升级**时先退出旧实例。启动新版后，使用原始 YAML 再生成一次主配置，再在 Clash Party 中刷新订阅。生成时沿用已有令牌。普通候选更新只需等待本地 Provider 下次拉取。
 
-## 快速开始
+「登录后在菜单栏启动」只打开菜单栏。「定时扫描并应用」需要手动开启，支持每 3、6、12、24 小时运行，默认间隔 6 小时。旧版默认的勾选状态不会触发新定时器。
 
-**要求**：macOS（Intel / Apple Silicon）、Go 1.22+、[Wails CLI](https://wails.io/docs/gettingstarted/installation)。
+## 速度和安全边界
 
-```bash
-# 安装 Wails CLI（若未装）
-go install github.com/wailsapp/wails/v2/cmd/wails@latest
+- 先用 cfst 筛选，再检查 TLS 证书及 WebSocket 101，按握手表现、可用的本地 Mihomo 延迟和边缘机房分布选择候选。握手延迟不能代表文件下载带宽。
+- 「CF动态测速」通过代理访问 HTTPS 检测地址，要求 HTTP 204，切换容差 50 毫秒。「CF动态容灾」依次使用测速组和原节点。空候选池指定原节点兜底。该顺序依据 [Mihomo 的策略组解析实现](https://github.com/MetaCubeX/mihomo/blob/Meta/adapter/outboundgroup/parser.go)。
+- 本地订阅每 60 秒更新候选。应用每 60 秒检查候选池，连续两轮失败的候选会被移除，至少保留一个。扫描合格候选少于两个时保留旧池。「回滚候选池」可交换当前与上一次备份。
+- 服务只监听 127.0.0.1:17653，使用随机令牌。配置和凭据保存在 `~/Library/Application Support/CF Auto Desktop/`，文件权限 0600。仅从回环 IP 读取 Mihomo 延迟，禁止跟随控制接口的重定向。
+- 保留原配置的 DNS 和分流规则，包括已有的 DIRECT。没有全局断网保护。可按需审查 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat) 的规则，应用不会自动订阅第三方规则或公共节点。
 
-# 开发模式（热重载）
-wails dev
+## 构建和测试
 
-# 打包（产出 build/bin/CF Auto Desktop.app）
-./build.sh
-```
-
-也可以手动：
+需要 macOS 13+、Xcode Command Line Tools 和 [Go 1.27.5](https://go.dev/dl/)。使用系统 AppKit，不需要 Wails 或 Node。应用包采用本地临时签名，未经 Apple 公证。
 
 ```bash
-wails build -platform darwin/arm64 -clean
+./build.sh dev          # 运行开发版本
+./build.sh              # 本机架构
+./build.sh universal    # Intel 和 Apple Silicon
 open "build/bin/CF Auto Desktop.app"
+
+go vet ./...
+go test -race ./...
+go test ./internal/engine -run '^$' -bench CandidateHistory -benchmem -count=3
 ```
 
-## 使用
-
-1. 点 **导入 YAML** — 选择你现在导入 Clash Party 的那份配置（含真实 UUID）
-2. 点 **一键下载官方 cfst** — 自动拉取并 SHA256 校验
-3. 选好原节点，点 **生成 Clash 配置** — 日志里会给订阅 URL
-4. 在 Clash Party 里**订阅 / 导入 URL** 粘贴订阅链接，或手动导入生成的 YAML
-5. 在 Clash Party 里切到「CF动态容灾」，App 留在菜单栏常驻
-
-**候选池自动更新**：Clash 每 60s 通过 HTTP 拉取 `cf-proxies.yaml`，无需重导入。
-
-## 项目结构
-
-```
-cf-auto-desktop/
-├── main.go               Wails 入口 + 单实例锁
-├── app.go                Wails bindings（暴露给前端 window.go.main.App.*）
-├── internal/engine/      核心业务逻辑（Go）
-│   ├── const.go          常量 / 扫描预设 / cfst 白名单
-│   ├── yaml.go           YAML 处理 / 配置生成
-│   ├── state.go          prefs/state 原子写
-│   ├── probe.go          TLS + WebSocket 101 探活
-│   ├── cfst.go           cfst 官方下载（SHA256 + zip-slip 拒绝）
-│   ├── provider.go       127.0.0.1 HTTP Provider
-│   ├── scan.go           扫描编排
-│   ├── macos.go          LaunchAgents / flock / Finder
-│   └── *_test.go         单元测试（15+）
-├── frontend/
-│   └── dist/             前端（index.html + style.css + app.js）
-├── build/                Wails 构建元数据
-└── build.sh              打包脚本
-```
-
-## 说明
-
-- 需要你自己准备：原始 Clash YAML（含真实 UUID）。CloudflareSpeedTest 已内置官方下载
-- **关窗不退出**：点窗口红 × 只是隐藏到 Dock，App 继续在后台跑 Provider 和定时扫描
-- **唤回窗口**：点 Dock 上的 CF Auto Desktop 图标
-- **真正退出**：`Cmd+Q` 或 Dock 图标右键 → 退出
-- 本工具不上传任何配置，也不修改 Clash Party 现有配置
-- 未做 Apple 签名 / 公证，仅建议自己使用
-
-## 参考
-
-- [Wails v2](https://wails.io/)
-- [CloudflareSpeedTest](https://github.com/XIU2/CloudflareSpeedTest)
-- [Mihomo HTTP Proxy Provider](https://wiki.metacubex.one/en/config/proxy-providers/)
+基准测试使用同一组 30 条模拟候选、同一文件系统和同一原子写入流程。individual 逐条读写，batch 整批提交。该测试不访问外网。模块说明见 [AGENTS.md](AGENTS.md) 和 [引擎说明](internal/engine/AGENTS.md)。

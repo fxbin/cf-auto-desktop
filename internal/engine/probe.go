@@ -1,11 +1,19 @@
+/**
+ * [INPUT]: TLS、WebSocket 与随机握手密钥
+ * [OUTPUT]: 验证协议并统计延迟分位数
+ * [POS]: 为扫描和健康检查提供主动测量
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha1"
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"sort"
@@ -18,6 +26,10 @@ import (
 // 返回 (握手耗时秒, CF 边缘 PoP 代码, ok)。
 // PoP 从响应头 cf-ray 的后缀取（如 7a1b2c-HKG → "HKG"）。
 func ProbeWS(ip, domain, wsPath string, timeout time.Duration) (float64, string, bool) {
+	return probeWS(context.Background(), ip, domain, wsPath, timeout)
+}
+
+func probeWS(ctx context.Context, ip, domain, wsPath string, timeout time.Duration) (float64, string, bool) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -34,11 +46,13 @@ func ProbeWS(ip, domain, wsPath string, timeout time.Duration) (float64, string,
 	expected := base64.StdEncoding.EncodeToString(h.Sum(nil))
 
 	dialer := &net.Dialer{Timeout: timeout}
-	raw, err := dialer.Dial("tcp", net.JoinHostPort(ip, "443"))
+	raw, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip, "443"))
 	if err != nil {
 		return 0, "", false
 	}
 	defer raw.Close()
+	interrupt := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer interrupt()
 	_ = raw.SetDeadline(time.Now().Add(timeout))
 
 	tlsCfg := &tls.Config{
@@ -70,7 +84,7 @@ func ProbeWS(ip, domain, wsPath string, timeout time.Duration) (float64, string,
 	}
 
 	// 读响应头直到 \r\n\r\n
-	reader := bufio.NewReader(conn)
+	reader := bufio.NewReader(io.LimitReader(conn, 16384))
 	var header strings.Builder
 	for {
 		line, err := reader.ReadString('\n')
@@ -126,7 +140,7 @@ type CandidateResult struct {
 	Median    float64 `json:"median"`   // P50（秒），0 表示无成功样本
 	P90       float64 `json:"p90"`      // P90（秒），0 表示无成功样本
 	HasMedian bool    `json:"has_median"`
-	PoP       string  `json:"pop"` // 主要 PoP（多数成功的那一个）
+	PoP       string  `json:"pop"`      // 主要 PoP（多数成功的那一个）
 	ProtoOK   bool    `json:"proto_ok"` // 协议是否通过（TLS+WS 101）
 }
 
@@ -143,7 +157,7 @@ func CheckCandidate(ip, domain, wsPath string, perfRepeat int, stop *StopEvent) 
 	if stop.IsSet() {
 		return CandidateResult{IP: ip, Attempts: 0}
 	}
-	sec, pop, ok := ProbeWS(ip, domain, wsPath, 5*time.Second)
+	sec, pop, ok := probeWS(stop.ctx, ip, domain, wsPath, 5*time.Second)
 	if !ok {
 		// 协议不过 → 直接返回，省下后续探测
 		return CandidateResult{IP: ip, Success: 0, Attempts: attempts, ProtoOK: false}
@@ -161,7 +175,7 @@ func CheckCandidate(ip, domain, wsPath string, perfRepeat int, stop *StopEvent) 
 			break
 		}
 		attempts++
-		s2, p2, ok2 := ProbeWS(ip, domain, wsPath, 5*time.Second)
+		s2, p2, ok2 := probeWS(stop.ctx, ip, domain, wsPath, 5*time.Second)
 		if ok2 {
 			latencies = append(latencies, s2)
 			if p2 != "" {

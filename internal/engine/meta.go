@@ -1,3 +1,9 @@
+/**
+ * [INPUT]: 探测结果与本地候选历史
+ * [OUTPUT]: 合并本轮记录并计算时效权重
+ * [POS]: 为扫描排序提供候选历史
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
+ */
 package engine
 
 import (
@@ -16,12 +22,12 @@ import (
 // 用途：
 //   - 选取时优先「最近验证过」的 IP（时间衰减）
 //   - 超过 MetaTTL 的 IP 自动降权（Anycast 会重路由，旧观测过期）
-//   - 健康探针持续维护 last_validated
+//   - 每轮扫描只提交一次候选历史
 type CandidateMetaEntry struct {
-	LastValidated  int64 `json:"last_validated"`   // Unix 秒
-	LastMihomoMs   int   `json:"last_mihomo_ms"`   // Mihomo 被动延迟（0=无）
-	FailCount      int   `json:"fail_count"`       // 连续失败次数
-	LastProbeOK    bool  `json:"last_probe_ok"`    // 最近一次主动探测是否成功
+	LastValidated int64 `json:"last_validated"` // Unix 秒
+	LastMihomoMs  int   `json:"last_mihomo_ms"` // Mihomo 被动延迟（0=无）
+	FailCount     int   `json:"fail_count"`     // 连续失败次数
+	LastProbeOK   bool  `json:"last_probe_ok"`  // 最近一次主动探测是否成功
 }
 
 // CandidateMetaMap IP → 元数据。
@@ -64,19 +70,36 @@ func SaveCandidateMeta(workdir string, m CandidateMetaMap) error {
 // ok=true 时更新 last_validated；ok=false 时累加 fail_count。
 func UpdateMetaFromProbe(workdir string, ip string, ok bool, mihomoMs int) {
 	m := LoadCandidateMeta(workdir)
+	m.record(ip, ok, mihomoMs, time.Now().Unix())
+	_ = SaveCandidateMeta(workdir, m)
+}
+
+func (m CandidateMetaMap) record(ip string, ok bool, mihomoMs int, now int64) {
 	e := m[ip]
 	e.LastProbeOK = ok
 	if mihomoMs > 0 {
 		e.LastMihomoMs = mihomoMs
 	}
 	if ok {
-		e.LastValidated = time.Now().Unix()
+		e.LastValidated = now
 		e.FailCount = 0
 	} else {
 		e.FailCount++
 	}
 	m[ip] = e
-	_ = SaveCandidateMeta(workdir, m)
+}
+
+// 预览沿用相同评分，但不改变下一轮扫描的历史。
+func mergeProbes(workdir string, results []CandidateResult, names map[string]string, delays map[string]MihomoDelay, preview bool) (CandidateMetaMap, error) {
+	m := LoadCandidateMeta(workdir)
+	now := time.Now().Unix()
+	for _, r := range results {
+		m.record(r.IP, r.ProtoOK, delays[names[r.IP]].DelayMs, now)
+	}
+	if preview {
+		return m, nil
+	}
+	return m, SaveCandidateMeta(workdir, m)
 }
 
 // TimeDecayFactor 计算时间衰减系数。
