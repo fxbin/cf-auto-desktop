@@ -1,7 +1,7 @@
 /**
  * [INPUT]: 菜单和窗口命令、引擎的本地状态
- * [OUTPUT]: 发布界面快照、任务进度和剪贴板内容
- * [POS]: 串行执行用户操作，协调订阅、定时扫描与退出
+ * [OUTPUT]: 发布界面快照、实时质量、安全报告和剪贴板内容
+ * [POS]: 串行执行用户操作，协调订阅、自适应扫描与退出
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 package main
@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,6 +32,8 @@ type app struct {
 	mu                 sync.Mutex
 	active             *engine.StopEvent
 	closing            bool
+	pendingNetwork     bool
+	preview            string
 }
 
 func newApp(wd string, send func(any)) *app {
@@ -56,6 +59,25 @@ func (a *app) submit(cmd, value string) {
 			go a.shutdown()
 		}
 		return
+	}
+	if cmd == "network" {
+		if a.active != nil {
+			a.pendingNetwork = true
+		} else if a.health != nil {
+			a.health.CheckSoon()
+		}
+		return
+	}
+	if cmd == "adaptive" {
+		if a.active != nil {
+			return
+		}
+		p, err := engine.ReadPrefs(a.wd)
+		if err != nil || !canRescan(p, time.Now()) {
+			return
+		}
+		a.log("线路持续波动，提前执行优选")
+		cmd = "scheduled"
 	}
 	if a.active != nil {
 		if cmd == "scheduled" {
@@ -86,6 +108,10 @@ func (a *app) submit(cmd, value string) {
 			a.shutdown()
 			return
 		}
+		if a.pendingNetwork && a.health != nil {
+			a.health.CheckSoon()
+		}
+		a.pendingNetwork = false
 		a.refresh(cmd)
 	}()
 }
@@ -102,13 +128,22 @@ func (a *app) shutdown() {
 	a.send(map[string]bool{"quit": true})
 }
 
+func canRescan(p engine.Prefs, now time.Time) bool {
+	return p.AutoScan && p.ScheduleEnabled && p.Cfst != "" && now.Sub(time.Unix(int64(p.LastAttempt), 0)) >= 30*time.Minute
+}
+
 func (a *app) serve() error {
 	if err := a.provider.Start(); err != nil {
 		return fmt.Errorf("本地订阅服务启动失败，%w", err)
 	}
 	if a.health == nil {
 		a.health = engine.NewHealthProbe(a.wd, time.Minute, 2)
-		go a.health.Start(a.log)
+		go a.health.Start(a.log, func(live engine.LiveQuality) {
+			a.send(map[string]any{"live": live.Text, "delay": live.Delay})
+			if live.Recheck {
+				a.submit("adaptive", "")
+			}
+		})
 	}
 	return nil
 }
@@ -130,8 +165,17 @@ func (a *app) refresh(cmd string) {
 			a.timer = time.AfterFunc(time.Duration(p.EveryHours)*time.Hour, func() { a.submit("scheduled", id) })
 		}
 	}
+	latest := "尚无优选记录"
+	if len(p.History) > 0 {
+		latest = "上次优选 · " + p.History[0]
+	}
+	if a.preview != "" {
+		latest = a.preview
+	}
 	a.send(map[string]any{
-		"status": a.status, "file": a.yamlPath, "nodes": a.names, "selected": a.selected,
+		"latest": latest, "deep": p.DeepTest, "strict": p.StrictMode,
+		"history": strings.Join(p.History, "\n"),
+		"status":  a.status, "file": a.yamlPath, "nodes": a.names, "selected": a.selected,
 		"installed": p.Cfst != "", "auto": enabled, "hours": p.EveryHours,
 		"light": p.ScanMode == "light", "login": engine.LoginEnabled(), "busy": false, "scanning": false,
 	})
@@ -169,10 +213,12 @@ func (a *app) execute(cmd, value string, stop *engine.StopEvent) error {
 		if _, err := engine.Setup(a.wd, a.yamlPath, value); err != nil {
 			return err
 		}
+		a.preview = ""
 		a.selected = value
 		if err := a.serve(); err != nil {
 			return err
 		}
+		a.health.CheckSoon()
 		a.status = "配置已生成"
 		a.log("请复制订阅 URL，在 Clash Party 中导入")
 	case "download":
@@ -186,7 +232,15 @@ func (a *app) execute(cmd, value string, stop *engine.StopEvent) error {
 			return err
 		}
 		a.status = "测速工具已导入"
+	case "audit":
+		text, err := engine.SecurityReport(a.wd, stop)
+		if err != nil {
+			return err
+		}
+		a.send(map[string]string{"audit": text})
+		a.status = "安全检查完成"
 	case "scan", "preview", "scheduled":
+		a.preview = ""
 		preview := cmd == "preview"
 		report, err := engine.DoScan(a.wd, stop, a.log, preview, "", "", "")
 		if err != nil {
@@ -194,11 +248,19 @@ func (a *app) execute(cmd, value string, stop *engine.StopEvent) error {
 		}
 		switch {
 		case preview:
+			if report.Qualified > 0 {
+				a.preview = "预览 · " + report.Best.Summary()
+			} else {
+				a.preview = "预览 · 无合格候选"
+			}
 			a.status = fmt.Sprintf("预览完成 · %d 个合格", report.Qualified)
 		case len(report.Chosen) < 2:
 			a.status = "候选不足，保留旧池"
 		default:
 			a.status = fmt.Sprintf("已更新 %d 个候选", len(report.Chosen))
+			if a.health != nil {
+				a.health.CheckSoon()
+			}
 		}
 		a.log(a.status)
 	case "rollback":
@@ -208,6 +270,10 @@ func (a *app) execute(cmd, value string, stop *engine.StopEvent) error {
 		}
 		if !ok {
 			return fmt.Errorf("尚无可回滚历史")
+		}
+		a.preview = ""
+		if a.health != nil {
+			a.health.CheckSoon()
 		}
 		a.status = "已回滚候选池"
 	case "copy", "config":
@@ -235,13 +301,23 @@ func (a *app) execute(cmd, value string, stop *engine.StopEvent) error {
 		a.send(map[string]string{"folder": a.wd})
 	case "login":
 		return engine.SetLogin(value == "1")
-	case "auto", "hours", "light":
+	case "auto", "hours", "light", "deep", "strict":
+		if cmd == "deep" && value == "1" && !engine.CoreAvailable() {
+			return fmt.Errorf("需要安装 Clash Party 才能开启深度测速")
+		}
+		if cmd == "strict" {
+			a.status = "重新生成并刷新订阅后生效"
+		}
 		hours, _ := strconv.Atoi(value)
 		if cmd == "hours" && !slices.Contains(engine.IntervalChoices, hours) {
 			return fmt.Errorf("无效扫描间隔")
 		}
 		return engine.UpdatePrefs(a.wd, func(p *engine.Prefs) {
 			switch cmd {
+			case "strict":
+				p.StrictMode = value == "1"
+			case "deep":
+				p.DeepTest = value == "1"
 			case "hours":
 				p.EveryHours = hours
 			case "auto":

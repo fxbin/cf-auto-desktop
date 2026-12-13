@@ -1,6 +1,6 @@
 /**
  * [INPUT]: 用户私有目录与 JSON 编码
- * [OUTPUT]: 原子读写偏好和节点凭据
+ * [OUTPUT]: 原子读写偏好、扫描摘要和节点凭据
  * [POS]: 统一引擎与桌面端的持久化接口
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
@@ -25,9 +25,12 @@ type Prefs struct {
 	EveryHours      int      `json:"every_hours"`
 	AutoScan        bool     `json:"auto_scan"`
 	ScheduleEnabled bool     `json:"schedule_enabled,omitempty"` // 旧版默认 auto_scan 为真，但没有运行定时器
+	DeepTest        bool     `json:"deep_test,omitempty"`
+	StrictMode      bool     `json:"strict_mode,omitempty"`
 	ScanMode        string   `json:"scan_mode"`
 	LastAttempt     float64  `json:"last_attempt"`
 	LastSuccess     float64  `json:"last_success"`
+	History         []string `json:"quality_history,omitempty"`
 	LastStatus      string   `json:"last_status"`
 	LastYamlPath    string   `json:"last_yaml_path,omitempty"` // 最近导入但未必已生成
 	LastNodes       []string `json:"last_nodes,omitempty"`     // 最近 YAML 的节点名

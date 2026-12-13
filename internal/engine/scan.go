@@ -1,5 +1,5 @@
 /**
- * [INPUT]: cfst 输出、主动探测和被动延迟
+ * [INPUT]: cfst 输出、协议检测和代理链路测量
  * [OUTPUT]: 排序并按边缘机房分组选取候选
  * [POS]: 编排扫描、预览和原子发布
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -12,7 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,17 +24,8 @@ type ScanReport struct {
 	Candidates int      `json:"candidates"`
 	Qualified  int      `json:"qualified"`
 	Chosen     []string `json:"chosen"`
-	Measure    string   `json:"measure"`
-}
-
-// scored 单个候选 IP 的评分（供 clusterByPoP 用）。
-// boost 是 Mihomo 被动延迟折算的加权（0–1，0.5 = 中性）。
-type scored struct {
-	ip    string
-	med   float64
-	okCnt int
-	pop   string
-	boost float64
+	Best       Quality
+	Measure    string `json:"measure"`
 }
 
 // CSVIps 从 result.csv 读前 limit 个去重 IPv4。
@@ -73,6 +65,12 @@ func CSVIps(csvFile string, limit int) ([]string, error) {
 // DoScan 扫描、二次校验、原子发布。失败保留旧节点池。
 func DoScan(workdir string, stop *StopEvent, log func(string), dryRun bool,
 	cfstOverride, csvOverride string, scanMode string) (*ScanReport, error) {
+	return runScan(workdir, stop, log, dryRun, cfstOverride, csvOverride, scanMode, CheckCandidate)
+}
+
+type probeFunc func(string, string, string, int, *StopEvent) CandidateResult
+
+func runScan(workdir string, stop *StopEvent, log func(string), dryRun bool, cfstOverride, csvOverride, scanMode string, probe probeFunc) (*ScanReport, error) {
 	if stop == nil {
 		stop = NewStopEvent()
 	}
@@ -234,7 +232,7 @@ func DoScan(workdir string, stop *StopEvent, log func(string), dryRun bool,
 			if stop.IsSet() {
 				return
 			}
-			results[i] = CheckCandidate(ip, state.Domain, state.Path, preset.PerfRepeat, stop)
+			results[i] = probe(ip, state.Domain, state.Path, preset.PerfRepeat, stop)
 		}(i, ip)
 	}
 	wg.Wait()
@@ -242,91 +240,81 @@ func DoScan(workdir string, stop *StopEvent, log func(string), dryRun bool,
 		return nil, fmt.Errorf("已取消扫描，原节点池不变")
 	}
 
-	// 被动信号：Mihomo 观测延迟（API 不可用时为空 map，boost 全 0.5 中性）
-	var mihomoDelays map[string]MihomoDelay
-	if data, err := os.ReadFile(filepath.Join(workdir, "clash-auto.yaml")); err == nil {
-		baseURL, secret := FetchControllerConfig(data)
-		if baseURL != "" {
-			mc := NewMihomoClient()
-			mc.BaseURL = baseURL
-			mc.Secret = secret
-			mihomoDelays = mc.FetchDelays()
-			if len(mihomoDelays) > 0 {
-				log(fmt.Sprintf("Mihomo 被动延迟反馈：%d 个节点", len(mihomoDelays)))
-			}
+	// 先读取历史并排名，最后合并本轮数据，避免本轮覆盖之前的失败。
+	names := map[string]string{}
+	for _, ip := range final {
+		names[ip] = candidateName(state, ip)
+	}
+	mc := controller(workdir)
+	delays, current, apiErr := mc.snapshot(stop.ctx)
+	if apiErr != nil {
+		log(apiErr.Error() + "，当前线路未知")
+		delays = map[string]MihomoDelay{}
+	}
+	if _, ok := delays[current]; ok && slices.ContainsFunc(final, func(ip string) bool { return names[ip] == current }) {
+		if ms, err := mc.measure(stop.ctx, current); err == nil {
+			delays[current] = MihomoDelay{Name: current, SampleN: 1, DelayMs: ms, LastSeen: time.Now(), Available: true}
+			log(fmt.Sprintf("当前代理 HTTPS 延迟 %d ms", ms))
+		} else {
+			delays[current] = MihomoDelay{SampleN: 1}
+			log("当前代理延迟测试失败")
 		}
 	}
-	// IP → 主动探测结果，用于给 Mihomo 名称（CF-DYN-XX）反查 IP
-	ipToName := map[string]string{}
-	if provData, err := LoadYAML(filepath.Join(workdir, "cf-proxies.yaml")); err == nil {
-		if proxies, ok := provData["proxies"].([]any); ok {
-			for _, it := range proxies {
-				if pm, ok := it.(map[string]any); ok {
-					ipToName[fmt.Sprint(pm["server"])] = fmt.Sprint(pm["name"])
+	history := LoadCandidateMeta(workdir)
+	passing := rank(results, names, delays, nil, history, current)
+	if prefs.DeepTest && len(passing) > 0 {
+		shortlist := clusterByPoP(passing, preset.Keep, 2)
+		log(fmt.Sprintf("独立测试 %d 条候选链路，不切换当前代理", len(shortlist)))
+		speeds, verified, err := testRoutes(stop.ctx, state, shortlist, log)
+		if err != nil {
+			return nil, err
+		}
+		var qualified []CandidateResult
+		for _, r := range results {
+			id := names[r.IP]
+			if d, ok := verified[id]; ok {
+				delays[id] = d
+				if d.Available {
+					qualified = append(qualified, r)
 				}
 			}
 		}
+		passing = rank(qualified, names, delays, speeds, history, current)
 	}
-
 	if stop.IsSet() {
 		return nil, fmt.Errorf("已取消扫描，原节点池不变")
 	}
-	metaMap, err := mergeProbes(workdir, results, ipToName, mihomoDelays, dryRun)
-	if err != nil {
-		log("候选历史保存失败：" + err.Error())
-	}
-
-	// 合格筛选 + Mihomo 被动加权 + 时间衰减
-	var passing []scored
-	for _, r := range results {
-		// 协议必须过；延迟 P50 ≤ 3.5s（性能门槛）
-		if r.ProtoOK && r.HasMedian && r.Median <= 3.5 {
-			boost := 0.5 // 中性
-			if name, ok := ipToName[r.IP]; ok {
-				if d, ok := mihomoDelays[name]; ok {
-					boost = BoostScore(d.DelayMs, d.SampleN)
-				}
-			}
-			decay := TimeDecayFactor(metaMap[r.IP].LastValidated)
-			eff := EffectiveScore(boost, decay)
-			passing = append(passing, scored{
-				ip: r.IP, med: r.Median, okCnt: r.Success,
-				pop: r.PoP, boost: eff, // boost 字段复用为综合分
-			})
+	if !dryRun {
+		recordRound(history, results, names, delays)
+		if err := SaveCandidateMeta(workdir, history); err != nil {
+			log("候选历史保存失败")
 		}
 	}
-	// 排序：综合分（Mihomo × 时间衰减）优先，其次 okCnt，最后主动延迟
-	sort.Slice(passing, func(i, j int) bool {
-		if passing[i].boost != passing[j].boost {
-			return passing[i].boost > passing[j].boost
-		}
-		if passing[i].okCnt != passing[j].okCnt {
-			return passing[i].okCnt > passing[j].okCnt
-		}
-		return passing[i].med < passing[j].med
-	})
 
 	// PoP 聚类选取：每个 PoP 最多保留 2 个 IP，优先保证拓扑多样性。
 	// 5 个 IP 若同 PoP 等于 1 个；跨 PoP 才有真正的容灾价值。
 	chosen := clusterByPoP(passing, preset.Keep, 2)
 
-	// 日志前 10 快的
-	printable := append([]scored{}, passing...)
-	sort.Slice(printable, func(i, j int) bool { return printable[i].med < printable[j].med })
-	for i, s := range printable {
+	for i, s := range passing {
 		if i >= 10 {
 			break
 		}
-		log(fmt.Sprintf("%s  握手 ok · P50 %.3fs · PoP=%s", s.ip, s.med, orDash(s.pop)))
+		log(fmt.Sprintf("候选 %d · %s", i+1, s.quality.Summary()))
 	}
-
 	report := &ScanReport{
 		Candidates: len(final),
 		Qualified:  len(passing),
 		Chosen:     chosen,
-		Measure:    "TLS + WebSocket 101; not full proxy bandwidth",
+		Measure:    "TLS + WebSocket 101",
 	}
 
+	if len(passing) > 0 {
+		report.Best = passing[0].quality
+		log("首选候选 · " + report.Best.Diagnosis())
+	}
+	if prefs.DeepTest {
+		report.Measure = "Mihomo HTTPS 204 + bounded download"
+	}
 	if len(chosen) < 2 {
 		log("合格候选不足 2 个；未覆盖原节点池。请考虑检查整体线路。")
 		if !dryRun {
@@ -337,7 +325,7 @@ func DoScan(workdir string, stop *StopEvent, log func(string), dryRun bool,
 		return report, nil
 	}
 	if dryRun {
-		log("预览模式，不写入：" + strings.Join(chosen, ", "))
+		log("预览结束，未修改候选池和优选历史")
 		return report, nil
 	}
 
@@ -347,9 +335,6 @@ func DoScan(workdir string, stop *StopEvent, log func(string), dryRun bool,
 	if stop.IsSet() {
 		return nil, fmt.Errorf("已取消扫描，原节点池不变")
 	}
-	if current, err := os.ReadFile(prevPath); err == nil {
-		_ = AtomicWrite(filepath.Join(workdir, "cf-proxies.previous.yaml"), string(current))
-	}
 	prov, err := GenerateProvider(state, chosen)
 	if err != nil {
 		return nil, err
@@ -358,11 +343,30 @@ func DoScan(workdir string, stop *StopEvent, log func(string), dryRun bool,
 	if err != nil {
 		return nil, err
 	}
-	if err := AtomicWrite(prevPath, text); err != nil {
-		return nil, err
+	currentPool, readErr := os.ReadFile(prevPath)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return nil, readErr
+	}
+	if string(currentPool) != text {
+		if len(currentPool) > 0 {
+			if err := AtomicWrite(filepath.Join(workdir, "cf-proxies.previous.yaml"), string(currentPool)); err != nil {
+				return nil, err
+			}
+		}
+		if stop.IsSet() {
+			return nil, fmt.Errorf("已取消扫描，原节点池不变")
+		}
+		if err := AtomicWrite(prevPath, text); err != nil {
+			return nil, err
+		}
 	}
 	_ = UpdatePrefs(workdir, func(p *Prefs) {
-		p.LastSuccess = float64(time.Now().Unix())
+		now := time.Now()
+		p.LastSuccess = float64(now.Unix())
+		p.History = append([]string{now.Format("01/02 15:04") + " · " + report.Best.Summary()}, p.History...)
+		if len(p.History) > 24 {
+			p.History = p.History[:24]
+		}
 		p.LastStatus = fmt.Sprintf("已更新 %d 个候选", len(chosen))
 	})
 	log("更新成功。Clash Party 的 HTTP Provider 将在下次拉取时读取新节点。")
@@ -377,8 +381,8 @@ func max(a, b int) int {
 }
 
 // clusterByPoP 按 PoP 聚类选取候选 IP。
-// 输入已按 (okCnt desc, med asc) 排好序；输出最多 maxTotal 个，
-// 每个 PoP 最多 perPoP 个。PoP 为空的候选视为独立组（"unknown"）。
+// 输入已按综合分与延迟排序；输出最多 maxTotal 个，
+// 每个 PoP 最多 perPoP 个。PoP 为空的候选共用一组（"unknown"）。
 func clusterByPoP(items []scored, maxTotal, perPoP int) []string {
 	if maxTotal <= 0 {
 		return nil

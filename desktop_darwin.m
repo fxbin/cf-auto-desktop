@@ -1,12 +1,13 @@
 /**
- * [INPUT]: AppKit 生命周期和 Go 发送的状态快照
- * [OUTPUT]: 菜单栏、设置窗口、文件选择与剪贴板操作
+ * [INPUT]: AppKit、系统网络变更和 Go 的质量快照
+ * [OUTPUT]: 实时菜单栏、设置、检查报告与扫描历史
  * [POS]: 主线程持有原生控件，所有业务命令交给 app.go
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 #import <AppKit/AppKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "_cgo_export.h"
+#import <SystemConfiguration/SystemConfiguration.h>
 
 static void sendAction(NSString *name, NSString *value) {
     desktopAction((char *)name.UTF8String, (char *)value.UTF8String);
@@ -44,10 +45,34 @@ static BOOL confirm(NSString *title, NSString *detail) {
     return alert.runModal == NSAlertFirstButtonReturn;
 }
 
+static void networkChanged(SCDynamicStoreRef store, CFArrayRef keys, void *info) {
+    sendAction(@"network", @"");
+}
+
+static void showReport(NSString *title, NSString *text) {
+    NSAlert *dialog = [NSAlert new];
+    dialog.messageText = title;
+    NSScrollView *area = [NSTextView scrollableTextView];
+    area.frame = NSMakeRect(0,0,570,300);
+    area.hasVerticalScroller = YES;
+    NSTextView *v = area.documentView;
+    v.editable = NO;
+    v.font = [NSFont systemFontOfSize:13];
+    v.textContainerInset = NSMakeSize(10,10);
+    v.string = text;
+    dialog.accessoryView = area;
+    [dialog addButtonWithTitle:@"关闭"];
+    [dialog runModal];
+}
+
 @interface Desktop : NSObject <NSApplicationDelegate, NSWindowDelegate>
 @property BOOL background;
 @property NSStatusItem *item;
-@property NSMenuItem *summary;
+@property NSMenuItem *summary, *liveItem, *latestItem;
+@property NSTextField *liveLabel, *latestLabel;
+@property NSButton *deep, *strict;
+@property NSString *liveText;
+@property SCDynamicStoreRef networkStore;
 @property NSWindow *window;
 @property NSTextField *status, *file, *tool;
 @property NSButton *login, *automatic, *light;
@@ -69,6 +94,16 @@ static BOOL confirm(NSString *title, NSString *detail) {
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     self.lines = [NSMutableArray array];
+    self.liveText = @"等待候选池健康检查";
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(woke:)
+        name:NSWorkspaceDidWakeNotification object:nil];
+    self.networkStore = SCDynamicStoreCreate(NULL, CFSTR("CF Auto Desktop"), networkChanged, NULL);
+    if (self.networkStore) {
+        NSArray *keys = @[@"State:/Network/Global/IPv4", @"State:/Network/Global/IPv6", @"State:/Network/Global/DNS"];
+        NSArray *patterns = @[@"State:/Network/Interface/.*/AirPort"];
+        SCDynamicStoreSetNotificationKeys(self.networkStore, (__bridge CFArrayRef)keys, (__bridge CFArrayRef)patterns);
+        SCDynamicStoreSetDispatchQueue(self.networkStore, dispatch_get_main_queue());
+    }
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     NSStatusBarButton *b = self.item.button;
     b.image = [NSImage imageWithSystemSymbolName:@"cloud.bolt" accessibilityDescription:@"CF Auto Desktop"];
@@ -79,6 +114,12 @@ static BOOL confirm(NSString *title, NSString *detail) {
     self.summary.enabled = NO;
     [menu addItem:[self menuItem:@"打开主窗口…" command:@"show" key:@","]];
     [menu addItem:NSMenuItem.separatorItem];
+    self.liveItem = [menu addItemWithTitle:self.liveText action:nil keyEquivalent:@""];
+    self.latestItem = [menu addItemWithTitle:@"尚无优选记录" action:nil keyEquivalent:@""];
+    self.liveItem.enabled = self.latestItem.enabled = NO;
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItem:[self menuItem:@"网络安全检查…" command:@"audit" key:@""]];
+    [menu addItem:[self menuItem:@"查看优选历史…" command:@"history" key:@""]];
     [menu addItem:[self menuItem:@"立即扫描并应用" command:@"scan" key:@""]];
     [menu addItem:[self menuItem:@"停止扫描" command:@"stop" key:@""]];
     [menu addItem:[self menuItem:@"复制订阅 URL" command:@"copy" key:@""]];
@@ -95,6 +136,19 @@ static BOOL confirm(NSString *title, NSString *detail) {
     NSApp.mainMenu = main;
     if (!self.background) [self show];
     sendAction(@"start", @"");
+}
+
+- (void)woke:(NSNotification *)notification {
+    sendAction(@"network", @"");
+}
+
+- (void)applicationWillTerminate:(NSNotification *)note {
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+    if (self.networkStore) {
+        SCDynamicStoreSetDispatchQueue(self.networkStore, NULL);
+        CFRelease(self.networkStore);
+        self.networkStore = NULL;
+    }
 }
 
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
@@ -134,6 +188,8 @@ static BOOL confirm(NSString *title, NSString *detail) {
 - (void)windowWillClose:(NSNotification *)note {
     self.window = nil;
     self.controls = nil;
+    self.deep = self.strict = nil;
+    self.liveLabel = self.latestLabel = nil;
     self.status = self.file = self.tool = nil;
     self.login = self.automatic = self.light = nil;
     self.nodes = self.hours = nil;
@@ -142,7 +198,7 @@ static BOOL confirm(NSString *title, NSString *detail) {
 
 - (void)buildWindow {
     self.controls = [NSMutableArray array];
-    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,650,582)
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,700,622)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
     self.window.releasedWhenClosed = NO;
@@ -164,7 +220,13 @@ static BOOL confirm(NSString *title, NSString *detail) {
     self.hours.target = self;
     self.hours.action = @selector(command:);
     [self.controls addObjectsFromArray:@[self.nodes,self.hours]];
-    self.automatic = [self check:@"定时扫描并应用" command:@"auto"];
+    self.liveLabel = label(self.liveText,13,YES);
+    self.latestLabel = label(@"尚无优选记录",12,NO);
+    self.deep = [self check:@"深度测速" command:@"deep"];
+    self.strict = [self check:@"生成全代理规则" command:@"strict"];
+    self.strict.toolTip = @"重新生成配置并刷新订阅后生效。关闭后再次生成可恢复原分流。";
+    self.deep.toolTip = @"独立测试候选代理。每轮最多下载 5 MiB 测速正文。";
+    self.automatic = [self check:@"定时与自适应优选" command:@"auto"];
     self.light = [self check:@"轻量扫描" command:@"light"];
     self.login = [self check:@"登录后在菜单栏启动" command:@"login"];
     NSButton *scan = [self button:@"立即扫描并应用" command:@"scan"];
@@ -183,10 +245,13 @@ static BOOL confirm(NSString *title, NSString *detail) {
 
     NSArray *rows = @[
         row(@[cloud,label(@"Cloudflare 接入优选",19,YES),space(),self.status]),
+        row(@[self.liveLabel,space(),[self button:@"安全检查…" command:@"audit"]]),
+        row(@[self.latestLabel,space(),[self button:@"优选历史…" command:@"history"]]),
         row(@[label(@"原始配置",13,YES),self.file,space(),[self button:@"导入 YAML…" command:@"import"]]),
         row(@[label(@"原始节点",13,YES),self.nodes,space(),[self button:@"生成 Clash 配置" command:@"generate"]]),
         row(@[label(@"测速工具",13,YES),self.tool,space(),[self button:@"下载官方 cfst" command:@"download"],[self button:@"手动导入…" command:@"tool"]]),
         row(@[self.automatic,self.hours,self.light,space(),self.login]),
+        row(@[self.deep,self.strict,space(),label(@"规则变更需重新生成配置并刷新订阅",11,NO)]),
         row(@[scan,[self button:@"仅预览" command:@"preview"],[self button:@"停止" command:@"stop"],space(),[self button:@"复制订阅 URL" command:@"copy"]]),
         row(@[[self button:@"打开生成的配置" command:@"config"],[self button:@"工作目录" command:@"folder"],space(),[self button:@"回滚候选池…" command:@"rollback"]]),
         row(@[label(@"运行日志",13,YES),space(),label(@"仅保留最近 150 条",11,NO)]),
@@ -210,6 +275,9 @@ static BOOL confirm(NSString *title, NSString *detail) {
     for (NSTextField *text in @[self.file,self.status]) {
         [text.widthAnchor constraintLessThanOrEqualToConstant:320].active = YES;
     }
+    for (NSTextField *text in @[self.liveLabel,self.latestLabel]) {
+        [text.widthAnchor constraintLessThanOrEqualToConstant:530].active = YES;
+    }
     [self render];
 }
 
@@ -217,6 +285,13 @@ static BOOL confirm(NSString *title, NSString *detail) {
     NSString *cmd = [sender identifier];
     if ([cmd isEqual:@"show"]) { [self show]; return; }
     if ([cmd isEqual:@"quit"]) { [NSApp terminate:nil]; return; }
+    if ([cmd isEqual:@"history"]) {
+        [self show];
+        NSString *entries = self.state[@"history"];
+        showReport(@"已应用的优选结果 · 每轮首选候选", entries.length ? entries : @"尚未应用优选结果。预览不会计入历史。");
+        return;
+    }
+    if ([cmd isEqual:@"audit"]) [self show];
     NSString *value = @"";
     if ([cmd isEqual:@"import"] || [cmd isEqual:@"tool"]) {
         NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -235,6 +310,16 @@ static BOOL confirm(NSString *title, NSString *detail) {
     } else if ([sender isKindOfClass:NSButton.class]) {
         value = [(NSButton *)sender state] == NSControlStateValueOn ? @"1" : @"0";
     }
+    if ([value isEqual:@"1"] && [cmd isEqual:@"deep"] &&
+        !confirm(@"启用独立代理测速？",@"扫描和预览时临时使用本机 Clash Party 内核，经候选代理访问 Google 的 204 检测地址和 Cloudflare 测速服务。每轮最多下载 5 MiB 测速正文。")) {
+        self.deep.state = NSControlStateValueOff;
+        return;
+    }
+    if ([value isEqual:@"1"] && [cmd isEqual:@"strict"] &&
+        !confirm(@"下次生成时覆盖分流规则？",@"保留显式 REJECT 和 REJECT-DROP，其余规则改为动态容灾。局域网和自定义拦截可能受影响。此选项不提供系统级断网保护。")) {
+        self.strict.state = NSControlStateValueOff;
+        return;
+    }
     sendAction(cmd,value);
 }
 
@@ -248,7 +333,13 @@ static BOOL confirm(NSString *title, NSString *detail) {
     NSDictionary *s = self.state;
     NSString *status = self.scanning ? @"扫描中…" : self.busy ? @"处理中…" : s[@"status"] ?: @"启动中";
     self.summary.title = [@"CF Auto · " stringByAppendingString:[status substringToIndex:MIN(status.length,32)]];
-    self.item.button.toolTip = self.summary.title;
+    self.item.button.toolTip = self.liveText;
+    self.liveItem.title = self.liveText;
+    NSString *last = s[@"latest"] ?: @"尚无优选记录";
+    self.latestItem.title = last;
+    self.liveLabel.stringValue = self.liveText;
+    self.latestLabel.stringValue = last;
+    self.latestLabel.toolTip = last;
     for (NSMenuItem *m in self.item.menu.itemArray) {
         if (!m.identifier || [m.identifier isEqual:@"show"] || [m.identifier isEqual:@"quit"]) continue;
         m.enabled = [m.identifier isEqual:@"stop"] ? self.scanning : !self.busy;
@@ -259,6 +350,8 @@ static BOOL confirm(NSString *title, NSString *detail) {
     for (NSControl *c in self.controls) c.enabled = [c.identifier isEqual:@"stop"] ? self.scanning : !self.busy;
     if (!s) return;
     self.login.state = [s[@"login"] boolValue];
+    self.deep.state = [s[@"deep"] boolValue];
+    self.strict.state = [s[@"strict"] boolValue];
     self.light.state = [s[@"light"] boolValue];
     self.automatic.state = [s[@"auto"] boolValue];
     [self.hours selectItemWithTag:[s[@"hours"] integerValue]];
@@ -276,6 +369,18 @@ static BOOL confirm(NSString *title, NSString *detail) {
 
 - (void)receive:(NSDictionary *)event {
     if (event[@"quit"]) { [NSApp replyToApplicationShouldTerminate:YES]; return; }
+    if (event[@"audit"]) {
+        [self show];
+        showReport(@"网络安全检查", event[@"audit"]);
+    }
+    if (event[@"live"]) {
+        self.liveText = event[@"live"];
+        NSStatusBarButton *button = self.item.button;
+        NSInteger ms = [event[@"delay"] integerValue];
+        button.imagePosition = NSImageLeft;
+        button.title = ms > 0 ? [NSString stringWithFormat:@" %ldms", (long)ms] : @"";
+        [self render];
+    }
     if (event[@"log"]) {
         [self.lines addObject:event[@"log"]];
         if (self.lines.count > 150) [self.lines removeObjectAtIndex:0];

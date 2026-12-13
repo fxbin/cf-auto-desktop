@@ -129,7 +129,16 @@ func parseCFRayPoP(cfRay string) string {
 	if i < 0 || i == len(cfRay)-1 {
 		return ""
 	}
-	return strings.ToUpper(cfRay[i+1:])
+	code := strings.ToUpper(cfRay[i+1:])
+	if len(code) > 4 {
+		return ""
+	}
+	for _, r := range code {
+		if r < 'A' || r > 'Z' {
+			return ""
+		}
+	}
+	return code
 }
 
 // CandidateResult 单个 IP 的探活结果（协议 + 性能解耦）。

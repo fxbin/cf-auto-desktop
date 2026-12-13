@@ -1,21 +1,26 @@
 /**
  * [INPUT]: 本机 Mihomo 控制接口
- * [OUTPUT]: 只读提取延迟并计算权重
+ * [OUTPUT]: 读取策略组选择和近期样本，提供指定节点延迟测试
  * [POS]: 为扫描排序补充被动延迟
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"go.yaml.in/yaml/v4"
+	"io"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"go.yaml.in/yaml/v4"
 )
 
 // MihomoClient 查询 Clash/Mihomo external-controller 的被动延迟数据。
@@ -24,12 +29,13 @@ import (
 // 回传给 CF Auto Desktop，作为主动探测之外的被动信号。
 //
 // 硬边界：
-//   - 只读（GET /proxies、GET /proxies/{name}），不改 Mihomo 状态
-//   - 失败静默返回空 map（Mihomo 未运行/未开 API 不阻断扫描）
+//   - 只读策略组，按需触发 HTTPS 延迟测试，不切换用户代理
+//   - 接口不可用时降级到握手测量
 //   - 只信任本地回环地址（127.0.0.1 / ::1）
 type MihomoClient struct {
 	BaseURL string // 如 http://127.0.0.1:9090
 	Secret  string // 可选；Bearer token
+	Group   string
 	Timeout time.Duration
 }
 
@@ -50,63 +56,113 @@ func NewMihomoClient() *MihomoClient {
 	}
 }
 
-// FetchDelays 拉取所有代理的被动延迟。Mihomo 不可用时返回空 map + 无错误。
-func (c *MihomoClient) FetchDelays() map[string]MihomoDelay {
-	out := map[string]MihomoDelay{}
-	if c == nil || c.BaseURL == "" {
-		return out
-	}
-	if !localController(c.BaseURL) {
-		return out
-	}
-	req, err := http.NewRequest(http.MethodGet, strings.TrimSuffix(c.BaseURL, "/")+"/proxies", nil)
+// 只使用生成配置声明的本机端口。
+func controller(wd string) *MihomoClient {
+	data, err := os.ReadFile(filepath.Join(wd, "clash-auto.yaml"))
 	if err != nil {
-		return out
+		return nil
+	}
+	base, secret, group := parseController(data)
+	if base == "" {
+		return nil
+	}
+	return &MihomoClient{BaseURL: base, Secret: secret, Group: group, Timeout: 2 * time.Second}
+}
+
+func (c *MihomoClient) get(ctx context.Context, path string, out any) error {
+	if c == nil || !localController(c.BaseURL) {
+		return fmt.Errorf("未配置本机控制接口")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSuffix(c.BaseURL, "/")+path, nil)
+	if err != nil {
+		return fmt.Errorf("控制地址无效")
 	}
 	if c.Secret != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Secret)
 	}
 	client := &http.Client{Timeout: c.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
-		return out // Mihomo 未运行
+		return fmt.Errorf("本机控制接口不可达")
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return out
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return fmt.Errorf("控制接口返回 HTTP %d", res.StatusCode)
 	}
+	if json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(out) != nil {
+		return fmt.Errorf("控制接口响应无效")
+	}
+	return nil
+}
 
-	var payload struct {
-		Proxies map[string]struct {
-			Name    string `json:"name"`
-			Type    string `json:"type"`
-			History []struct {
-				Time  string `json:"time"`
-				Delay int    `json:"delay"`
-			} `json:"history"`
-		} `json:"proxies"`
+type runtimeNode struct {
+	Now     string
+	History []struct {
+		Time  time.Time
+		Delay int
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return out
-	}
+}
 
-	for name, p := range payload.Proxies {
-		// 只关心我们的动态候选（CF-DYN-*）与原节点
+func (c *MihomoClient) snapshot(ctx context.Context) (map[string]MihomoDelay, string, error) {
+	var data struct{ Proxies map[string]runtimeNode }
+	if err := c.get(ctx, "/proxies", &data); err != nil {
+		return nil, "", err
+	}
+	if data.Proxies == nil {
+		return nil, "", fmt.Errorf("控制接口未返回代理列表")
+	}
+	group := c.Group
+	if group == "" {
+		group = Chooser
+	}
+	current := data.Proxies[group].Now
+	for range 4 {
+		next := data.Proxies[current].Now
+		if next == "" {
+			break
+		}
+		current = next
+	}
+	delays := map[string]MihomoDelay{}
+	for name, node := range data.Proxies {
 		if !strings.HasPrefix(name, "CF-DYN-") {
 			continue
 		}
-		d := MihomoDelay{Name: name, Available: true}
-		if len(p.History) > 0 {
-			last := p.History[len(p.History)-1]
-			d.DelayMs = last.Delay
-			d.SampleN = len(p.History)
-			if t, err := time.Parse(time.RFC3339, last.Time); err == nil {
-				d.LastSeen = t
+		d := MihomoDelay{Name: name}
+		for _, sample := range node.History {
+			if age := time.Since(sample.Time); age < 0 || age > 10*time.Minute {
+				continue
+			}
+			d.SampleN++
+			if sample.Time.After(d.LastSeen) {
+				d.DelayMs = sample.Delay
+				d.LastSeen = sample.Time
+				d.Available = sample.Delay > 0
 			}
 		}
-		out[name] = d
+		delays[name] = d
 	}
-	return out
+	return delays, current, nil
+}
+
+func (c *MihomoClient) FetchDelays() map[string]MihomoDelay {
+	d, _, _ := c.snapshot(context.Background())
+	return d
+}
+
+func (c *MihomoClient) measure(ctx context.Context, name string) (int, error) {
+	var res struct{ Delay int }
+	q := url.Values{"url": {healthURL}, "expected": {"204"}, "timeout": {"4000"}}
+	probe := *c
+	probe.Timeout = 5 * time.Second
+	err := probe.get(ctx, "/proxies/"+url.PathEscape(name)+"/delay?"+q.Encode(), &res)
+	if err != nil {
+		return 0, err
+	}
+	if res.Delay <= 0 {
+		return 0, fmt.Errorf("代理未返回有效延迟")
+	}
+	return res.Delay, nil
 }
 
 // BoostScore 把 Mihomo 被动延迟折算成主动探测的加权分。
@@ -145,21 +201,31 @@ func localController(raw string) bool {
 
 // FetchControllerConfig 只读取顶层字段，忽略节点内部的同名字段。
 func FetchControllerConfig(clashYAML []byte) (baseURL, secret string) {
+	baseURL, secret, _ = parseController(clashYAML)
+	return
+}
+
+func parseController(data []byte) (string, string, string) {
 	var cfg struct {
 		Controller string `yaml:"external-controller"`
-		Secret     string `yaml:"secret"`
+		Secret     string
+		Rules      []string
 	}
-	if yaml.Unmarshal(clashYAML, &cfg) != nil || cfg.Controller == "" {
-		return "", ""
+	if yaml.Unmarshal(data, &cfg) != nil || cfg.Controller == "" {
+		return "", "", ""
 	}
-	baseURL = cfg.Controller
-	if !strings.Contains(baseURL, "://") {
-		baseURL = "http://" + baseURL
+	base := cfg.Controller
+	if !strings.Contains(base, "://") {
+		base = "http://" + base
 	}
-	if !localController(baseURL) {
-		return "", ""
+	if !localController(base) {
+		return "", "", ""
 	}
-	return baseURL, cfg.Secret
+	group := Chooser
+	if len(cfg.Rules) > 0 && cfg.Rules[len(cfg.Rules)-1] == "MATCH,"+Fallback {
+		group = Fallback
+	}
+	return base, cfg.Secret, group
 }
 
 // FormatDelayMs 人类可读延迟。

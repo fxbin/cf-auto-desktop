@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	healthURL = "https://www.gstatic.com/generate_204"
 	AppName   = "CF Auto Desktop"
 	Provider  = "cf-dynamic-local"
 	Port      = 17653

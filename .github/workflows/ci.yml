@@ -85,11 +85,14 @@ jobs:
             echo "::warning::体积超过 9 MiB，请检查新增依赖"
           fi
 
-      - name: Upload .app artifact
+      - name: 保留应用包结构和执行权限
+        run: ditto -c -k --sequesterRsrc --keepParent "build/bin/CF Auto Desktop.app" "CF-Auto-Desktop-macos-arm64.app.zip"
+
+      - name: Upload arm64 zip
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: CF-Auto-Desktop-macos-arm64
-          path: build/bin/CF Auto Desktop.app
+          path: CF-Auto-Desktop-macos-arm64.app.zip
+          archive: false
           retention-days: 14
           if-no-files-found: error
 
@@ -122,11 +125,14 @@ jobs:
       - name: Build .app (darwin/universal)
         run: ./build.sh universal
 
-      - name: Upload universal .app
+      - name: 保留应用包结构和执行权限
+        run: ditto -c -k --sequesterRsrc --keepParent "build/bin/CF Auto Desktop.app" "CF-Auto-Desktop-macos-universal.app.zip"
+
+      - name: Upload universal zip
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: CF-Auto-Desktop-macos-universal
-          path: build/bin/CF Auto Desktop.app
+          path: CF-Auto-Desktop-macos-universal.app.zip
+          archive: false
           retention-days: 30
           if-no-files-found: error
 

@@ -24,10 +24,13 @@ import (
 //   - 超过 MetaTTL 的 IP 自动降权（Anycast 会重路由，旧观测过期）
 //   - 每轮扫描只提交一次候选历史
 type CandidateMetaEntry struct {
-	LastValidated int64 `json:"last_validated"` // Unix 秒
-	LastMihomoMs  int   `json:"last_mihomo_ms"` // Mihomo 被动延迟（0=无）
-	FailCount     int   `json:"fail_count"`     // 连续失败次数
-	LastProbeOK   bool  `json:"last_probe_ok"`  // 最近一次主动探测是否成功
+	LastValidated int64   `json:"last_validated"` // Unix 秒
+	LastMihomoMs  int     `json:"last_mihomo_ms"` // Mihomo 被动延迟（0=无）
+	FailCount     int     `json:"fail_count"`     // 连续失败次数
+	Identity      string  `json:"identity,omitempty"`
+	Stability     float64 `json:"stability,omitempty"`
+	Rounds        int     `json:"rounds,omitempty"`
+	LastProbeOK   bool    `json:"last_probe_ok"` // 最近一次主动探测是否成功
 }
 
 // CandidateMetaMap IP → 元数据。
@@ -76,6 +79,16 @@ func UpdateMetaFromProbe(workdir string, ip string, ok bool, mihomoMs int) {
 
 func (m CandidateMetaMap) record(ip string, ok bool, mihomoMs int, now int64) {
 	e := m[ip]
+	point := 0.0
+	if ok {
+		point = 1
+	}
+	if e.Rounds == 0 {
+		e.Stability = point
+	} else {
+		e.Stability = 0.75*e.Stability + 0.25*point
+	}
+	e.Rounds++
 	e.LastProbeOK = ok
 	if mihomoMs > 0 {
 		e.LastMihomoMs = mihomoMs
@@ -92,14 +105,22 @@ func (m CandidateMetaMap) record(ip string, ok bool, mihomoMs int, now int64) {
 // 预览沿用相同评分，但不改变下一轮扫描的历史。
 func mergeProbes(workdir string, results []CandidateResult, names map[string]string, delays map[string]MihomoDelay, preview bool) (CandidateMetaMap, error) {
 	m := LoadCandidateMeta(workdir)
-	now := time.Now().Unix()
-	for _, r := range results {
-		m.record(r.IP, r.ProtoOK, delays[names[r.IP]].DelayMs, now)
-	}
+	recordRound(m, results, names, delays)
 	if preview {
 		return m, nil
 	}
 	return m, SaveCandidateMeta(workdir, m)
+}
+
+func recordRound(m CandidateMetaMap, results []CandidateResult, names map[string]string, delays map[string]MihomoDelay) {
+	now := time.Now().Unix()
+	for _, r := range results {
+		id := names[r.IP]
+		if m[r.IP].Identity != id {
+			m[r.IP] = CandidateMetaEntry{Identity: id}
+		}
+		m.record(r.IP, r.ProtoOK && (r.Attempts == 0 || r.Success*2 > r.Attempts), delays[id].DelayMs, now)
+	}
 }
 
 // TimeDecayFactor 计算时间衰减系数。

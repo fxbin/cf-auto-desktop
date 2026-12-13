@@ -1,12 +1,13 @@
 /**
  * [INPUT]: 原始 Clash YAML 和节点凭据
- * [OUTPUT]: 派生配置、生成候选池并支持回滚
+ * [OUTPUT]: 派生稳定命名的候选和可选全代理规则，支持回滚
  * [POS]: 维护主配置与候选池的结构约束
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 package engine
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"net"
 	"os"
@@ -206,6 +207,12 @@ func deepCopy(v any) any {
 	}
 }
 
+// 线路名称与候选顺序无关，避免旧延迟匹配到另一条线路。
+func candidateName(s *State, ip string) string {
+	hash := sha256.Sum256([]byte(s.Domain + "\x00" + s.Path + "\x00" + s.NodeName + "\x00" + ip))
+	return fmt.Sprintf("CF-DYN-%x", hash[:6])
+}
+
 // GenerateProvider 生成 cf-proxies.yaml（1–5 个不重复 IPv4）。
 func GenerateProvider(state *State, ips []string) (map[string]any, error) {
 	if len(ips) < 1 || len(ips) > 5 {
@@ -222,8 +229,8 @@ func GenerateProvider(state *State, ips []string) (map[string]any, error) {
 		seen[ip] = true
 	}
 	proxies := make([]any, 0, len(ips))
-	for i, ip := range ips {
-		name := fmt.Sprintf("CF-DYN-%02d", i+1)
+	for _, ip := range ips {
+		name := candidateName(state, ip)
 		proxies = append(proxies, DeriveNode(state.Node, ip, name, state.Domain))
 	}
 	return map[string]any{"proxies": proxies}, nil
@@ -231,7 +238,7 @@ func GenerateProvider(state *State, ips []string) (map[string]any, error) {
 
 // GenerateMain 生成主配置（含 Provider + 策略组）。
 func GenerateMain(config map[string]any, state *State) (map[string]any, error) {
-	const healthURL = "https://www.gstatic.com/generate_204"
+
 	out := deepCopy(config).(map[string]any)
 
 	providers, _ := out["proxy-providers"].(map[string]any)
@@ -379,6 +386,32 @@ func Setup(workdir, configFile, nodeName string) (string, error) {
 		return "", err
 	}
 
+	prefs, err := ReadPrefs(workdir)
+	if err != nil {
+		return "", err
+	}
+	if prefs.StrictMode {
+		main["mode"] = "rule"
+		// 保留明确的拒绝规则，以免将原先拦截的请求转发出去。
+		rules, _ := main["rules"].([]any)
+		var guarded []any
+		for _, raw := range rules {
+			rule, _ := raw.(string)
+			parts := strings.Split(rule, ",")
+			n := len(parts) - 1
+			if strings.EqualFold(strings.TrimSpace(parts[n]), "no-resolve") {
+				n--
+			}
+			if n < 1 {
+				continue
+			}
+			switch strings.TrimSpace(parts[n]) {
+			case "REJECT", "REJECT-DROP":
+				guarded = append(guarded, raw)
+			}
+		}
+		main["rules"] = append(guarded, "MATCH,"+Fallback)
+	}
 	if err := os.MkdirAll(workdir, 0o700); err != nil {
 		return "", err
 	}

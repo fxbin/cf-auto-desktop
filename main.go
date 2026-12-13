@@ -1,5 +1,5 @@
 /**
- * [INPUT]: AppKit 事件、启动参数和单实例锁
+ * [INPUT]: AppKit 与系统网络事件、启动参数和单实例锁
  * [OUTPUT]: 运行菜单栏，向主线程投递界面更新
  * [POS]: Go 与 macOS 之间唯一的跨语言入口
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -8,7 +8,7 @@ package main
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc
-#cgo LDFLAGS: -framework AppKit -framework UniformTypeIdentifiers
+#cgo LDFLAGS: -framework SystemConfiguration -framework AppKit -framework UniformTypeIdentifiers
 #include <stdlib.h>
 void runDesktop(int background);
 void updateDesktop(const char *json);

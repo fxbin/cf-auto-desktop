@@ -487,13 +487,13 @@ func TestFallbackGroupHasOriginalNodeAsFallback(t *testing.T) {
 
 func TestClusterByPoP(t *testing.T) {
 	items := []scored{
-		{ip: "1.1.1.1", med: 0.1, okCnt: 3, pop: "HKG"},
-		{ip: "1.1.1.2", med: 0.2, okCnt: 3, pop: "HKG"},
-		{ip: "1.1.1.3", med: 0.3, okCnt: 3, pop: "HKG"}, // 第三个 HKG，应丢
-		{ip: "2.2.2.1", med: 0.4, okCnt: 3, pop: "NRT"},
-		{ip: "2.2.2.2", med: 0.5, okCnt: 3, pop: "NRT"},
-		{ip: "3.3.3.1", med: 0.6, okCnt: 3, pop: "SJC"},
-		{ip: "4.4.4.1", med: 0.7, okCnt: 3, pop: ""}, // unknown
+		{ip: "1.1.1.1", med: 0.1, pop: "HKG"},
+		{ip: "1.1.1.2", med: 0.2, pop: "HKG"},
+		{ip: "1.1.1.3", med: 0.3, pop: "HKG"}, // 第三个 HKG，应丢
+		{ip: "2.2.2.1", med: 0.4, pop: "NRT"},
+		{ip: "2.2.2.2", med: 0.5, pop: "NRT"},
+		{ip: "3.3.3.1", med: 0.6, pop: "SJC"},
+		{ip: "4.4.4.1", med: 0.7, pop: ""}, // unknown
 	}
 	got := clusterByPoP(items, 5, 2)
 	want := []string{"1.1.1.1", "1.1.1.2", "2.2.2.1", "2.2.2.2", "3.3.3.1"}
@@ -509,10 +509,10 @@ func TestClusterByPoP(t *testing.T) {
 
 func TestClusterByPoPLimitsPerPoP(t *testing.T) {
 	items := []scored{
-		{ip: "1.1.1.1", med: 0.1, okCnt: 3, pop: "HKG"},
-		{ip: "1.1.1.2", med: 0.2, okCnt: 3, pop: "HKG"},
-		{ip: "1.1.1.3", med: 0.3, okCnt: 3, pop: "HKG"},
-		{ip: "1.1.1.4", med: 0.4, okCnt: 3, pop: "HKG"},
+		{ip: "1.1.1.1", med: 0.1, pop: "HKG"},
+		{ip: "1.1.1.2", med: 0.2, pop: "HKG"},
+		{ip: "1.1.1.3", med: 0.3, pop: "HKG"},
+		{ip: "1.1.1.4", med: 0.4, pop: "HKG"},
 	}
 	got := clusterByPoP(items, 10, 1) // 每 PoP 只 1 个
 	if len(got) != 1 || got[0] != "1.1.1.1" {

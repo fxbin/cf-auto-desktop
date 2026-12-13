@@ -59,3 +59,18 @@ func TestMenuLifecycle(t *testing.T) {
 		t.Fatal("退出超时")
 	}
 }
+
+func TestAdaptiveCooldown(t *testing.T) {
+	now := time.Now()
+	p := engine.Prefs{Cfst: "fixture", AutoScan: true, LastAttempt: float64(now.Unix())}
+	if canRescan(p, now.Add(time.Hour)) {
+		t.Fatal("未开启应保持静默")
+	}
+	p.ScheduleEnabled = true
+	if canRescan(p, now.Add(time.Minute)) {
+		t.Fatal("未限频")
+	}
+	if !canRescan(p, now.Add(31*time.Minute)) {
+		t.Fatal("未恢复")
+	}
+}
